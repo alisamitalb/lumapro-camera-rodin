@@ -1,0 +1,22 @@
+# Gradle & Kotlin caches
+.gradle/
+.kotlin/
+build/
+app/build/
+app/.cxx/
+*.iml
+
+# Local machine SDK paths
+local.properties
+
+# IDE
+.idea/
+.DS_Store
+
+# Build outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.log

@@ -1,0 +1,126 @@
+#version 450
+
+// Stage 1: Zero-Copy Reference Frame Pre-Demosaic (4096x3072 RAW16 -> RGBA16F Linear Guidance)
+// Uses 20x20 workgroup shared-memory tile (1.6 KB LDS) to minimize global RAW16 texture reads.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform usampler2D uRawTex;  // VK_FORMAT_R16_UINT zero-copy AHardwareBuffer
+layout(set = 0, binding = 1) uniform sampler2D  uLscTex;  // RGBA32F center-normalized hardware LSC
+layout(set = 0, binding = 2, rgba16f) uniform writeonly image2D uRefLinear;
+
+layout(push_constant) uniform PushConsts {
+    ivec2 rawSize;
+    ivec2 lscSize;
+    vec4  blackLevel4;
+    vec4  awbAndWhite; // xyz = awbGains, w = whiteLevel
+    int   cfaPattern;
+} pc;
+
+shared float sWbRaw[20][20];
+
+int siteType(ivec2 p) {
+    int idx = ((p.y & 1) << 1) | (p.x & 1);
+    if (pc.cfaPattern == 0) return idx;
+    if (pc.cfaPattern == 1) return (idx == 0) ? 1 : ((idx == 1) ? 0 : ((idx == 2) ? 3 : 2));
+    if (pc.cfaPattern == 2) return (idx == 0) ? 2 : ((idx == 1) ? 3 : ((idx == 2) ? 0 : 1));
+    return (idx == 0) ? 3 : ((idx == 1) ? 2 : ((idx == 2) ? 1 : 0));
+}
+
+float loadRawWb(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), pc.rawSize - ivec2(1));
+    float val = float(texelFetch(uRawTex, c, 0).r);
+    int idx = ((c.y & 1) << 1) | (c.x & 1);
+    float bl = (idx == 0) ? pc.blackLevel4.x
+             : ((idx == 1) ? pc.blackLevel4.y
+             : ((idx == 2) ? pc.blackLevel4.z : pc.blackLevel4.w));
+    float lin = clamp((val - bl) / max(1.0, pc.awbAndWhite.w - bl), 0.0, 1.0);
+
+    vec2 uv = vec2(c) / max(vec2(pc.rawSize - ivec2(1)), vec2(1.0));
+    vec2 sz = max(vec2(pc.lscSize), vec2(1.0));
+    vec2 lscUv = (clamp(uv, 0.0, 1.0) * max(sz - vec2(1.0), vec2(0.0)) + 0.5) / sz;
+    vec3 lsc = texture(uLscTex, lscUv).rgb;
+
+    int t = siteType(c);
+    float gain = (t == 0) ? (lsc.r * pc.awbAndWhite.x)
+               : ((t == 3) ? (lsc.b * pc.awbAndWhite.z)
+                           : (lsc.g * pc.awbAndWhite.y));
+    return lin * gain;
+}
+
+void main() {
+    ivec2 wgOrigin = ivec2(gl_WorkGroupID.xy) * 16 - ivec2(2);
+    uint flatId = gl_LocalInvocationID.y * 16u + gl_LocalInvocationID.x;
+
+    // Cooperatively load 20x20 = 400 texels across 256 invocations
+    for (uint i = flatId; i < 400u; i += 256u) {
+        int ly = int(i / 20u);
+        int lx = int(i % 20u);
+        sWbRaw[ly][lx] = loadRawWb(wgOrigin + ivec2(lx, ly));
+    }
+    barrier();
+
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= pc.rawSize.x || p.y >= pc.rawSize.y) return;
+
+    int sx = int(gl_LocalInvocationID.x) + 2;
+    int sy = int(gl_LocalInvocationID.y) + 2;
+
+    float C  = sWbRaw[sy][sx];
+    float N  = sWbRaw[sy - 1][sx];
+    float S  = sWbRaw[sy + 1][sx];
+    float W  = sWbRaw[sy][sx - 1];
+    float E  = sWbRaw[sy][sx + 1];
+    float N2 = sWbRaw[sy - 2][sx];
+    float S2 = sWbRaw[sy + 2][sx];
+    float W2 = sWbRaw[sy][sx - 2];
+    float E2 = sWbRaw[sy][sx + 2];
+    float NW = sWbRaw[sy - 1][sx - 1];
+    float NE = sWbRaw[sy - 1][sx + 1];
+    float SW = sWbRaw[sy + 1][sx - 1];
+    float SE = sWbRaw[sy + 1][sx + 1];
+
+    // Single-pixel hot/dead impulse guard on same-color neighbors
+    float sMin = min(min(N2, S2), min(W2, E2));
+    float sMax = max(max(N2, S2), max(W2, E2));
+    float sSpan = max(sMax - sMin, 0.015);
+    C = clamp(C, max(0.0, sMin - sSpan * 1.25), sMax + sSpan * 1.25);
+
+    // 5x5 Pre-AWB Edge-Directed Hamilton-Adams + Malvar Demosaic (zero zippering!)
+    int t = siteType(p);
+    float r, g, b;
+    if (t == 0 || t == 3) {
+        float dh = abs(W - E) + abs(2.0 * C - W2 - E2);
+        float dv = abs(N - S) + abs(2.0 * C - N2 - S2);
+        float gh = 0.5 * (W + E) + 0.25 * (2.0 * C - W2 - E2);
+        float gv = 0.5 * (N + S) + 0.25 * (2.0 * C - N2 - S2);
+        float wH = smoothstep(-0.025, 0.025, dv - dh);
+        float gRaw = mix(gv, gh, wH);
+        float gMin = min(min(N, S), min(W, E));
+        float gMax = max(max(N, S), max(W, E));
+        float gPad = (gMax - gMin) * 0.20 + 0.01;
+        g = clamp(gRaw, max(0.0, gMin - gPad), gMax + gPad);
+
+        float opp = (6.0 * C + 2.0 * (NE + NW + SE + SW) - 1.5 * (N2 + S2 + E2 + W2)) * 0.125;
+        float dMin = min(min(NW, NE), min(SW, SE));
+        float dMax = max(max(NW, NE), max(SW, SE));
+        float dPad = (dMax - dMin) * 0.25 + 0.01;
+        opp = clamp(opp, max(0.0, dMin - dPad), dMax + dPad);
+
+        if (t == 0) { r = C; b = opp; } else { b = C; r = opp; }
+    } else if (t == 1) {
+        g = C;
+        float rEst = (5.0 * C + 4.0 * (E + W) - (NW + NE + SW + SE) - (E2 + W2) + 0.5 * (N2 + S2)) * 0.125;
+        float bEst = (5.0 * C + 4.0 * (N + S) - (NW + NE + SW + SE) - (N2 + S2) + 0.5 * (E2 + W2)) * 0.125;
+        r = clamp(rEst, max(0.0, min(E, W) - 0.04), max(E, W) + 0.04);
+        b = clamp(bEst, max(0.0, min(N, S) - 0.04), max(N, S) + 0.04);
+    } else {
+        g = C;
+        float rEst = (5.0 * C + 4.0 * (N + S) - (NW + NE + SW + SE) - (N2 + S2) + 0.5 * (E2 + W2)) * 0.125;
+        float bEst = (5.0 * C + 4.0 * (E + W) - (NW + NE + SW + SE) - (E2 + W2) + 0.5 * (N2 + S2)) * 0.125;
+        r = clamp(rEst, max(0.0, min(N, S) - 0.04), max(N, S) + 0.04);
+        b = clamp(bEst, max(0.0, min(E, W) - 0.04), max(E, W) + 0.04);
+    }
+
+    vec3 outRgb = clamp(vec3(r, g, b), vec3(0.0), vec3(12.0));
+    imageStore(uRefLinear, p, vec4(outRgb, 1.0));
+}

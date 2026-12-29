@@ -1,0 +1,241 @@
+#version 450
+
+// Stage 2A: Wronski (SIGGRAPH 2019) Channel-Wise Anisotropic Raw-Bayer Multi-Frame Accumulation
+// Reads zero-copy VK_FORMAT_R16_UINT AHardwareBuffer directly, accumulates in IEEE FP16/FP32 storage images!
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform usampler2D uRawTex;     // VK_FORMAT_R16_UINT zero-copy AHB of frame k
+layout(set = 0, binding = 1) uniform sampler2D  uLscTex;     // RGBA32F center-normalized hardware LSC
+layout(set = 0, binding = 2) uniform sampler2D  uRefLinear;  // RGBA16F pre-demosaiced Reference guidance (4096x3072)
+layout(set = 0, binding = 3, rgba16f) uniform image2D uAccRgb;
+layout(set = 0, binding = 4, rgba16f) uniform image2D uAccW;
+
+layout(std140, set = 0, binding = 5) uniform AccumUbo {
+    ivec4 dims;         // x=rawW, y=rawH, z=outW, w=outH
+    ivec4 stripInfo;    // x=renderY0, y=renderH, z=lscW, w=lscH
+    ivec4 flags;        // x=cfaPattern, y=sensorRotation, z=mirrorX, w=passMode (3=Ref0, 0=Normal, 2=Shasta)
+    vec4  blackLevel4;
+    vec4  awbAndWhite;  // xyz=awbGains, w=whiteLevel
+    vec4  cropAndGain;  // xy=cropScale, z=gainMatch, w=scaleFactor
+    vec4  noiseParams;  // x=baseNoiseSigma, y=shotNoiseScale, z=0, w=0
+    vec4  flowPairs[40];// 80 vec2 flow tiles packed as 40 vec4 (xy = tile 2i, zw = tile 2i+1)
+} ubo;
+
+int siteType(ivec2 p) {
+    int idx = ((p.y & 1) << 1) | (p.x & 1);
+    int cfa = ubo.flags.x;
+    if (cfa == 0) return idx;
+    if (cfa == 1) return (idx == 0) ? 1 : ((idx == 1) ? 0 : ((idx == 2) ? 3 : 2));
+    if (cfa == 2) return (idx == 0) ? 2 : ((idx == 1) ? 3 : ((idx == 2) ? 0 : 1));
+    return (idx == 0) ? 3 : ((idx == 1) ? 2 : ((idx == 2) ? 1 : 0));
+}
+
+vec2 mapOutputUvToSensor(vec2 uv) {
+    vec2 outUv = (uv - 0.5) * ubo.cropAndGain.xy + 0.5;
+    if (ubo.flags.z == 1) outUv.x = 1.0 - outUv.x;
+    vec2 rawF = vec2(ubo.dims.xy - ivec2(1));
+    int rot = ubo.flags.y;
+    if (rot == 90)  return vec2(outUv.y * rawF.x, (1.0 - outUv.x) * rawF.y);
+    if (rot == 270) return vec2((1.0 - outUv.y) * rawF.x, outUv.x * rawF.y);
+    if (rot == 180) return vec2((1.0 - outUv.x) * rawF.x, (1.0 - outUv.y) * rawF.y);
+    return vec2(outUv.x * rawF.x, outUv.y * rawF.y);
+}
+
+vec2 readFlowTile(int idx) {
+    vec4 pair = ubo.flowPairs[idx >> 1];
+    return ((idx & 1) == 0) ? pair.xy : pair.zw;
+}
+
+vec2 sampleFlow(vec2 sensorPos) {
+    vec2 g = clamp((sensorPos / vec2(ubo.dims.xy)) * vec2(10.0, 8.0) - 0.5, vec2(0.0), vec2(9.0, 7.0));
+    ivec2 i0 = ivec2(floor(g));
+    ivec2 i1 = min(i0 + ivec2(1), ivec2(9, 7));
+    vec2 f = fract(g);
+    vec2 f00 = readFlowTile(i0.y * 10 + i0.x);
+    vec2 f10 = readFlowTile(i0.y * 10 + i1.x);
+    vec2 f01 = readFlowTile(i1.y * 10 + i0.x);
+    vec2 f11 = readFlowTile(i1.y * 10 + i1.x);
+    return mix(mix(f00, f10, f.x), mix(f01, f11, f.x), f.y);
+}
+
+vec3 sampleLsc(vec2 sensorUv) {
+    vec2 sz = max(vec2(ubo.stripInfo.zw), vec2(1.0));
+    vec2 lscUv = (clamp(sensorUv, 0.0, 1.0) * max(sz - vec2(1.0), vec2(0.0)) + 0.5) / sz;
+    return texture(uLscTex, lscUv).rgb;
+}
+
+vec3 sampleRefSensor(vec2 sensorPos) {
+    vec2 uv = (clamp(sensorPos, vec2(0.0), vec2(ubo.dims.xy - ivec2(1))) + 0.5) / vec2(ubo.dims.xy);
+    return texture(uRefLinear, uv).rgb;
+}
+
+float readRawUnscaled(ivec2 p) {
+    ivec2 c = clamp(p, ivec2(0), ubo.dims.xy - ivec2(1));
+    float val = float(texelFetch(uRawTex, c, 0).r);
+    int idx = ((c.y & 1) << 1) | (c.x & 1);
+    float bl = (idx == 0) ? ubo.blackLevel4.x
+             : ((idx == 1) ? ubo.blackLevel4.y
+             : ((idx == 2) ? ubo.blackLevel4.z : ubo.blackLevel4.w));
+    return clamp((val - bl) / max(1.0, ubo.awbAndWhite.w - bl), 0.0, 1.0);
+}
+
+void main() {
+    ivec2 localCoord = ivec2(gl_GlobalInvocationID.xy);
+    if (localCoord.x >= ubo.dims.z || localCoord.y >= ubo.stripInfo.y) return;
+
+    vec2 uv = vec2(
+        (float(localCoord.x) + 0.5) / float(ubo.dims.z),
+        (float(ubo.stripInfo.x + localCoord.y) + 0.5) / float(ubo.dims.w)
+    );
+    vec2 sensorPos = mapOutputUvToSensor(uv);
+    int passMode = ubo.flags.w;
+    vec2 flow = (passMode == 3) ? vec2(0.0) : sampleFlow(sensorPos);
+    vec2 posK = clamp(sensorPos + flow, vec2(2.0), vec2(ubo.dims.xy - ivec2(3)));
+
+    // Exact sensor-space Reference guidance + Wronski 2019 local structure tensor
+    vec3 refRgb = sampleRefSensor(sensorPos);
+    vec3 rL = sampleRefSensor(sensorPos + vec2(-1.0,  0.0));
+    vec3 rR = sampleRefSensor(sensorPos + vec2( 1.0,  0.0));
+    vec3 rU = sampleRefSensor(sensorPos + vec2( 0.0, -1.0));
+    vec3 rD = sampleRefSensor(sensorPos + vec2( 0.0,  1.0));
+    vec3 refPatch = (refRgb * 2.0 + rL + rR + rU + rD) * (1.0 / 6.0);
+
+    float yC = dot(refRgb, vec3(0.2126, 0.7152, 0.0722));
+    float yL = dot(rL, vec3(0.2126, 0.7152, 0.0722));
+    float yR = dot(rR, vec3(0.2126, 0.7152, 0.0722));
+    float yU = dot(rU, vec3(0.2126, 0.7152, 0.0722));
+    float yD = dot(rD, vec3(0.2126, 0.7152, 0.0722));
+    vec2 gRaw = vec2(yR - yL, yD - yU);
+    float gradMag = length(gRaw);
+    // 2nd-derivative ridge/corner detector: stays high on 1-sensor-px thin typography strokes & inner loops
+    // (like 'R' in CARBON) where centered (yR - yL) cancels to zero!
+    float lapMag = abs(4.0 * yC - (yL + yR + yU + yD)) * 0.50;
+    vec2 eN = (gradMag > 0.0002) ? (gRaw / gradMag) : vec2(1.0, 0.0);
+    vec2 eT = vec2(-eN.y, eN.x);
+
+    float sig = max(0.005, dot(refPatch, vec3(0.2126, 0.7152, 0.0722)));
+    float localSigma = ubo.noiseParams.x + ubo.noiseParams.y * sqrt(sig);
+    float aniso = smoothstep(localSigma * 0.55, localSigma * 2.35, gradMag);
+    float ridge = smoothstep(localSigma * 0.70, localSigma * 2.40, lapMag);
+    float edgeOrRidge = max(aniso, ridge * 0.85);
+    // Gate along-edge tightening strictly to true corners/inner loops (where aniso is low)
+    // so diagonal strokes like 'N' preserve smooth along-edge anti-aliasing while 'R' loops stay sharp!
+    float trueCorner = ridge * (1.0 - aniso * 0.75);
+
+    float refTight = (passMode == 3) ? 0.92 : 1.00;
+    float sigPerp = mix(0.40, 0.25, edgeOrRidge) * refTight;
+    float sigPara = mix(mix(0.40, 0.56, aniso), 0.36, trueCorner) * refTight;
+    float inv2Perp = 0.5 / (sigPerp * sigPerp);
+    float inv2Para = 0.5 / (sigPara * sigPara);
+
+    // Alias-free edge-respecting chroma kernel for sparser R-G / B-G color differences (Wronski §4.3)
+    float sigPerpC = mix(0.62, 0.45, aniso);
+    float sigParaC = 0.72;
+    float inv2PerpC = 0.5 / (sigPerpC * sigPerpC);
+    float inv2ParaC = 0.5 / (sigParaC * sigParaC);
+
+    vec2 sensorUv = posK / max(vec2(ubo.dims.xy - ivec2(1)), vec2(1.0));
+    vec3 wbMul = sampleLsc(sensorUv) * ubo.awbAndWhite.xyz;
+    float gainMatch = ubo.cropAndGain.z;
+    ivec2 center = ivec2(floor(posK + 0.5));
+
+    vec3 splatSum = vec3(0.0); // .g = sharp Quincunx Green; .r = (R - G) color diff; .b = (B - G) color diff
+    vec3 splatW = vec3(0.0);
+    vec3 isoSum = vec3(0.0);   // Full RGB patch for motion robustness & Shasta highlight check
+    vec3 isoW = vec3(0.0);
+    float maxRawInBlock = 0.0;
+
+    for (int oy = -1; oy <= 1; ++oy) {
+        for (int ox = -1; ox <= 1; ++ox) {
+            ivec2 q = center + ivec2(ox, oy);
+            float rawV = readRawUnscaled(q);
+            maxRawInBlock = max(maxRawInBlock, rawV);
+            int t = siteType(q);
+            float chGain = (t == 0) ? wbMul.r : ((t == 3) ? wbMul.b : wbMul.g);
+            float val = clamp(rawV * chGain * gainMatch, 0.0, 8.0);
+
+            vec2 d = vec2(q) - posK;
+            float dp = dot(d, eN);
+            float dt = dot(d, eT);
+            float wIso = exp(-dot(d, d) * 0.95);
+
+            if (t == 0 || t == 3) {
+                // Edge-directed local Green right at this R/B site (all 4 cardinal neighbors are Green in same frame!)
+                float gScale = wbMul.g * gainMatch;
+                float gN = readRawUnscaled(q + ivec2( 0, -1)) * gScale;
+                float gS = readRawUnscaled(q + ivec2( 0,  1)) * gScale;
+                float gW = readRawUnscaled(q + ivec2(-1,  0)) * gScale;
+                float gE = readRawUnscaled(q + ivec2( 1,  0)) * gScale;
+                float wH = 1.0 / (abs(gW - gE) + 0.004);
+                float wV = 1.0 / (abs(gN - gS) + 0.004);
+                float gAtQ = clamp((wH * 0.5 * (gW + gE) + wV * 0.5 * (gN + gS)) / (wH + wV), 0.0, 8.0);
+                float cd = clamp(val - gAtQ, -6.0, 6.0);
+                float kC = exp(-(dp * dp * inv2PerpC + dt * dt * inv2ParaC));
+                if (t == 0) {
+                    splatSum.r += cd  * kC;   splatW.r += kC;
+                    isoSum.r   += val * wIso; isoW.r   += wIso;
+                } else {
+                    splatSum.b += cd  * kC;   splatW.b += kC;
+                    isoSum.b   += val * wIso; isoW.b   += wIso;
+                }
+            } else {
+                float kW = exp(-(dp * dp * inv2Perp + dt * dt * inv2Para));
+                splatSum.g += val * kW;   splatW.g += kW;
+                isoSum.g   += val * wIso; isoW.g   += wIso;
+            }
+        }
+    }
+
+    if (passMode == 3) {
+        // Frame 0 (Reference): sharpest Lucky-Imaging frame; subtle 1.15x edge anchor lets all N aligned frames contribute full super-res!
+        float refAnchor = mix(1.0, 1.15, edgeOrRidge);
+        imageStore(uAccRgb, localCoord, vec4(splatSum * refAnchor, 0.0));
+        imageStore(uAccW,   localCoord, vec4(splatW   * refAnchor, 0.0));
+        return;
+    }
+
+    vec3 curPatch = isoSum / max(isoW, vec3(0.0001));
+    float wFrame = 0.0;
+
+    if (passMode == 2) {
+        // Shasta -1.85 EV dark highlight recovery frame
+        float refPeak = max(refRgb.r, max(refRgb.g, refRgb.b));
+        float shastaPeak = max(curPatch.r, max(curPatch.g, curPatch.b));
+        float hiMask = smoothstep(1.05, 1.55, refPeak);
+        float alignOk = smoothstep(refPeak * 0.65, refPeak * 0.90, shastaPeak);
+        wFrame = hiMask * alignOk * 4.5;
+    } else {
+        // Google HDR+ (Hasinoff SIGGRAPH 2016) Green-Only Wiener Shrink Weighting:
+        // Uses ONLY the 2x-denser, unamplified Green channel (zero 2x AWB R/B noise bias!).
+        // Static photon noise (d <= 1.25 * sigma) merges at 100% weight (1.0) -> true sqrt(N) noise collapse!
+        // Real motion / ghosting (d > 4.2 * sigma) is cleanly rejected to 0.0!
+        float curGSharp = splatSum.g / max(splatW.g, 0.0001);
+        float gPatchDiff = abs(curPatch.g - refPatch.g);
+        float gPixDiff = abs(curGSharp - refRgb.g);
+        float effDiff = mix(gPatchDiff, max(gPatchDiff, gPixDiff * 0.95), edgeOrRidge);
+        float effSigma = localSigma * mix(1.00, 0.68, edgeOrRidge);
+        float s2 = max(1e-6, effSigma * effSigma);
+        float d2 = effDiff * effDiff;
+
+        float wRob = 0.0;
+        if (effDiff < effSigma * 4.20) {
+            float excess = max(0.0, d2 - 1.55 * s2);
+            wRob = 1.0 / (1.0 + excess / (2.0 * s2));
+        }
+
+        float shadowBoostMul = 1.0;
+        if (gainMatch < 0.82) {
+            float notClipped = 1.0 - smoothstep(0.55, 0.85, maxRawInBlock);
+            float inShadow = 1.0 - smoothstep(0.03, 0.24, sig);
+            shadowBoostMul = notClipped * (1.0 + 0.85 * inShadow);
+        }
+        wFrame = clamp(wRob * shadowBoostMul, 0.0, 4.0);
+    }
+
+    if (isnan(wFrame) || isinf(wFrame) || wFrame <= 0.0) return;
+
+    vec3 prevRgb = imageLoad(uAccRgb, localCoord).rgb;
+    vec3 prevW   = imageLoad(uAccW,   localCoord).rgb;
+    imageStore(uAccRgb, localCoord, vec4(prevRgb + splatSum * wFrame, 0.0));
+    imageStore(uAccW,   localCoord, vec4(prevW   + splatW   * wFrame, 0.0));
+}

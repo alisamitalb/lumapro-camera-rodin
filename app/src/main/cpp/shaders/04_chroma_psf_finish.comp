@@ -1,0 +1,301 @@
+#version 450
+
+// Stage 2C: Sub-Pixel Chroma Impulse Guard + Edge-Stopping Bilateral + HDR+ Multi-Scale LTM +
+// Zero-Halo Optical f/1.5 PSF Deconvolution -> Coalesced Packed RGBA8 Storage Buffer (0 Java Heap!)
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uGradedTex; // RGBA16F graded strip (outW x renderH)
+layout(std430, set = 0, binding = 1) writeonly buffer OutPixels {
+    uint rgba[];
+} outBuf;
+
+layout(push_constant) uniform FinishPush {
+    ivec4 stripDims; // x=outW, y=renderH, z=padTop, w=yOutH
+    vec4  paramsA;   // x=scaleFactor, y=chromaStrength, z=lumaDenoise, w=sabreSharp
+    vec4  paramsB;   // x=noiseFloor, y=hdrPlusStrength, z=0, w=0
+} pc;
+
+vec3 rgb2ycbcr(vec3 rgb) {
+    float y  =  0.2990 * rgb.r + 0.5870 * rgb.g + 0.1140 * rgb.b;
+    float cb = -0.1687 * rgb.r - 0.3313 * rgb.g + 0.5000 * rgb.b;
+    float cr =  0.5000 * rgb.r - 0.4187 * rgb.g - 0.0813 * rgb.b;
+    return vec3(y, cb, cr);
+}
+
+vec3 ycbcr2rgb(vec3 ycc) {
+    float r = ycc.x + 1.4020 * ycc.z;
+    float g = ycc.x - 0.3441 * ycc.y - 0.7141 * ycc.z;
+    float b = ycc.x + 1.7720 * ycc.y;
+    return clamp(vec3(r, g, b), 0.0, 1.0);
+}
+
+float median9(float v[9]) {
+    for (int i = 0; i < 5; ++i) {
+        for (int j = i + 1; j < 9; ++j) {
+            if (v[j] < v[i]) {
+                float tmp = v[i]; v[i] = v[j]; v[j] = tmp;
+            }
+        }
+    }
+    return v[4];
+}
+
+vec3 sampleSrc(vec2 uv, float maxValidV) {
+    return texture(uGradedTex, vec2(clamp(uv.x, 0.0, 1.0), clamp(uv.y, 0.0, maxValidV))).rgb;
+}
+
+void main() {
+    int ox = int(gl_GlobalInvocationID.x);
+    int outRow = int(gl_GlobalInvocationID.y);
+    if (ox >= pc.stripDims.x || outRow >= pc.stripDims.w) return;
+
+    int sy = outRow + pc.stripDims.z; // offset past top halo padding
+    vec2 texDims = vec2(textureSize(uGradedTex, 0));
+    vec2 texelSize = 1.0 / max(texDims, vec2(1.0));
+    float maxValidV = (float(pc.stripDims.y) - 0.5) * texelSize.y;
+    vec2 uv = (vec2(float(ox), float(sy)) + 0.5) * texelSize;
+
+    float scaleFactor = pc.paramsA.x;
+    float strength    = pc.paramsA.y;
+    float lumaDenoise = pc.paramsA.z;
+    float sabreSharp  = pc.paramsA.w;
+    float noiseFloor  = pc.paramsB.x;
+    float hdrPlusStr  = pc.paramsB.y;
+
+    vec3 cRgb = sampleSrc(uv, maxValidV);
+    vec3 cYcc = rgb2ycbcr(cRgb);
+    float cY = cYcc.x;
+    vec2 nativeStep = texelSize * max(scaleFactor, 1.0);
+
+    // 0. Spike-Only 3x3 Cb/Cr Impulse Guard
+    vec2 cStep = nativeStep * 0.85;
+    float cb9[9];
+    float cr9[9];
+    int k = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            vec3 ycc3 = rgb2ycbcr(sampleSrc(uv + vec2(float(dx), float(dy)) * cStep, maxValidV));
+            cb9[k] = ycc3.y;
+            cr9[k] = ycc3.z;
+            ++k;
+        }
+    }
+    vec2 medChroma = vec2(median9(cb9), median9(cr9));
+    float chromaJump = length(cYcc.yz - medChroma);
+    float spikeMix = smoothstep(0.065, 0.16, chromaJump) * clamp(strength, 0.0, 1.0);
+    vec2 baseChroma = mix(cYcc.yz, medChroma, spikeMix * 0.88);
+
+    // Pre-compute fine (0.60 sensor-px) and true optical (1.15 sensor-px) luminance neighborhoods
+    // so BOTH Chroma Bilateral and Luma Denoise/PSF share the exact edge & flat-surface mask!
+    vec2 s1 = nativeStep * 0.60;
+    float yN  = rgb2ycbcr(sampleSrc(uv + vec2(0.0, -s1.y), maxValidV)).x;
+    float yS  = rgb2ycbcr(sampleSrc(uv + vec2(0.0,  s1.y), maxValidV)).x;
+    float yW  = rgb2ycbcr(sampleSrc(uv + vec2(-s1.x, 0.0), maxValidV)).x;
+    float yE  = rgb2ycbcr(sampleSrc(uv + vec2( s1.x, 0.0), maxValidV)).x;
+    float yNW = rgb2ycbcr(sampleSrc(uv + vec2(-s1.x, -s1.y), maxValidV)).x;
+    float yNE = rgb2ycbcr(sampleSrc(uv + vec2( s1.x, -s1.y), maxValidV)).x;
+    float ySW = rgb2ycbcr(sampleSrc(uv + vec2(-s1.x,  s1.y), maxValidV)).x;
+    float ySE = rgb2ycbcr(sampleSrc(uv + vec2( s1.x,  s1.y), maxValidV)).x;
+
+    vec2 sOpt = nativeStep * 1.15;
+    vec2 sOptD = nativeStep * 0.85;
+    float oN  = rgb2ycbcr(sampleSrc(uv + vec2(0.0, -sOpt.y), maxValidV)).x;
+    float oS  = rgb2ycbcr(sampleSrc(uv + vec2(0.0,  sOpt.y), maxValidV)).x;
+    float oW  = rgb2ycbcr(sampleSrc(uv + vec2(-sOpt.x, 0.0), maxValidV)).x;
+    float oE  = rgb2ycbcr(sampleSrc(uv + vec2( sOpt.x, 0.0), maxValidV)).x;
+    float oNW = rgb2ycbcr(sampleSrc(uv + vec2(-sOptD.x, -sOptD.y), maxValidV)).x;
+    float oNE = rgb2ycbcr(sampleSrc(uv + vec2( sOptD.x, -sOptD.y), maxValidV)).x;
+    float oSW = rgb2ycbcr(sampleSrc(uv + vec2(-sOptD.x,  sOptD.y), maxValidV)).x;
+    float oSE = rgb2ycbcr(sampleSrc(uv + vec2( sOptD.x,  sOptD.y), maxValidV)).x;
+
+    float gx1 = (yNE + 2.0 * yE + ySE) - (yNW + 2.0 * yW + ySW);
+    float gy1 = (ySW + 2.0 * yS + ySE) - (yNW + 2.0 * yN + yNE);
+    float gx2 = (oNE + 2.0 * oE + oSE) - (oNW + 2.0 * oW + oSW);
+    float gy2 = (oSW + 2.0 * oS + oSE) - (oNW + 2.0 * oN + oNE);
+    float edgeMag = max((abs(gx1) + abs(gy1)) * 0.25, (abs(gx2) + abs(gy2)) * 0.25);
+    float nf = max(noiseFloor, 0.0020);
+    // Tight flat mask: identifies smooth plastic/walls while protecting carpet fibers, embossed logos & text!
+    float flatMask = 1.0 - smoothstep(nf * 1.35, nf * 3.80, edgeMag);
+
+    float nbMinFine = min(cY, min(min(min(yN, yS), min(yW, yE)), min(min(yNW, yNE), min(ySW, ySE))));
+    float nbMaxFine = max(cY, max(max(max(yN, yS), max(yW, yE)), max(max(yNW, yNE), max(ySW, ySE))));
+    float nbMinOpt  = min(nbMinFine, min(min(min(oN, oS), min(oW, oE)), min(min(oNW, oNE), min(oSW, oSE))));
+    float nbMaxOpt  = max(nbMaxFine, max(max(max(oN, oS), max(oW, oE)), max(max(oNW, oNE), max(oSW, oSE))));
+    float localContrast = nbMaxOpt - nbMinOpt;
+
+    // 1. XydriCamX Edge-Stopping 5x5 Chroma Bilateral (lib_ChromaDenoise = 0.875)
+    // Silky neutral beige plastic & chrome grille while preserving vivid red/blue carpet threads!
+    float nightAmt = clamp(lumaDenoise, 0.0, 1.0);
+    float neutralMask = 1.0 - smoothstep(0.035, 0.13, length(baseChroma));
+    float hiIsoChroma = max(nightAmt, smoothstep(0.68, 0.90, clamp(strength, 0.0, 1.0)));
+    float chromaBoost = clamp(max(hiIsoChroma, max(flatMask * 0.95, neutralMask * 0.78)), 0.0, 1.0);
+
+    vec2 cBilaStep = nativeStep * mix(0.85, 1.35, flatMask);
+    vec2 sumC = baseChroma * mix(1.30, 0.90, chromaBoost);
+    float wSumC = mix(1.30, 0.90, chromaBoost);
+    float sigmaYC = mix(0.022, 0.072, chromaBoost);
+    float inv2sC = 1.0 / (2.0 * sigmaYC * sigmaYC);
+    float inv2Chroma = mix(440.0, 100.0, chromaBoost);
+    int cRad = (chromaBoost > 0.22) ? 2 : 1;
+    for (int dy = -2; dy <= 2; ++dy) {
+        if (dy < -cRad || dy > cRad) continue;
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx < -cRad || dx > cRad) continue;
+            if (dx == 0 && dy == 0) continue;
+            vec3 nbYcc = rgb2ycbcr(sampleSrc(uv + vec2(float(dx), float(dy)) * cBilaStep, maxValidV));
+            float dyL = nbYcc.x - cY;
+            vec2 dc = nbYcc.yz - baseChroma;
+            float w = exp(-(dyL * dyL) * inv2sC - dot(dc, dc) * inv2Chroma);
+            sumC += nbYcc.yz * w;
+            wSumC += w;
+        }
+    }
+    float chromaMix = clamp(mix(strength * 0.68, 0.97, chromaBoost), 0.55, 0.97);
+    vec2 cleanChroma = mix(baseChroma, sumC / wSumC, chromaMix);
+
+    // 2. XydriCamX 2-Scale Edge-Stopping Spatial Luma Denoise (lib_SpatialDenMi1..4, lib_LumaDHSabreL1=5000):
+    // Cleans BOTH 1px pixel grain AND 2-3px mottled grain on smooth plastic/walls while stopping strictly at edges!
+    float finalY = cY;
+    float flatSmooth = flatMask * flatMask;
+    float effLumaDenoise = max(lumaDenoise, 0.42 * flatSmooth);
+    if (effLumaDenoise > 0.02 && flatMask > 0.08) {
+        float sigmaL = mix(0.014, 0.048, clamp(effLumaDenoise, 0.0, 1.0));
+        float inv2sL = 1.0 / (2.0 * sigmaL * sigmaL);
+        float sumY = cY;
+        float wSumY = 1.0;
+
+        // Scale 1: Fine 1-pixel grain (s1 = 0.60 sensor-px + optical ring 1.15 sensor-px)
+        float wN  = exp(-((yN  - cY) * (yN  - cY)) * inv2sL); sumY += yN  * wN;  wSumY += wN;
+        float wS  = exp(-((yS  - cY) * (yS  - cY)) * inv2sL); sumY += yS  * wS;  wSumY += wS;
+        float wW  = exp(-((yW  - cY) * (yW  - cY)) * inv2sL); sumY += yW  * wW;  wSumY += wW;
+        float wE  = exp(-((yE  - cY) * (yE  - cY)) * inv2sL); sumY += yE  * wE;  wSumY += wE;
+        float wNW = exp(-((yNW - cY) * (yNW - cY)) * inv2sL) * 0.72; sumY += yNW * wNW; wSumY += wNW;
+        float wNE = exp(-((yNE - cY) * (yNE - cY)) * inv2sL) * 0.72; sumY += yNE * wNE; wSumY += wNE;
+        float wSW = exp(-((ySW - cY) * (ySW - cY)) * inv2sL) * 0.72; sumY += ySW * wSW; wSumY += wSW;
+        float wSE = exp(-((ySE - cY) * (ySE - cY)) * inv2sL) * 0.72; sumY += ySE * wSE; wSumY += wSE;
+
+        // Already-fetched optical ring (1.15 sensor-px) kills medium plastic grain at ZERO extra texture reads!
+        float optW = 0.85 * flatMask;
+        float woN  = exp(-((oN  - cY) * (oN  - cY)) * inv2sL) * optW; sumY += oN  * woN;  wSumY += woN;
+        float woS  = exp(-((oS  - cY) * (oS  - cY)) * inv2sL) * optW; sumY += oS  * woS;  wSumY += woS;
+        float woW  = exp(-((oW  - cY) * (oW  - cY)) * inv2sL) * optW; sumY += oW  * woW;  wSumY += woW;
+        float woE  = exp(-((oE  - cY) * (oE  - cY)) * inv2sL) * optW; sumY += oE  * woE;  wSumY += woE;
+        float woNW = exp(-((oNW - cY) * (oNW - cY)) * inv2sL) * optW * 0.72; sumY += oNW * woNW; wSumY += woNW;
+        float woNE = exp(-((oNE - cY) * (oNE - cY)) * inv2sL) * optW * 0.72; sumY += oNE * woNE; wSumY += woNE;
+        float woSW = exp(-((oSW - cY) * (oSW - cY)) * inv2sL) * optW * 0.72; sumY += oSW * woSW; wSumY += woSW;
+        float woSE = exp(-((oSE - cY) * (oSE - cY)) * inv2sL) * optW * 0.72; sumY += oSE * woSE; wSumY += woSE;
+
+        // Scale 2: Wide 2.1 sensor-px mottled grain cleaner strictly on flat surfaces
+        if (flatSmooth > 0.22 || effLumaDenoise > 0.24) {
+            vec2 s2 = nativeStep * 2.15;
+            float wideW = clamp(max(flatSmooth * 0.80, (effLumaDenoise - 0.20) * 1.15), 0.0, 0.85);
+            vec2 offs[8] = vec2[8](
+                vec2(0.0, -s2.y), vec2(0.0, s2.y), vec2(-s2.x, 0.0), vec2(s2.x, 0.0),
+                vec2(-s2.x * 0.75, -s2.y * 0.75), vec2(s2.x * 0.75, -s2.y * 0.75),
+                vec2(-s2.x * 0.75,  s2.y * 0.75), vec2(s2.x * 0.75,  s2.y * 0.75)
+            );
+            for (int i = 0; i < 8; ++i) {
+                float ov = rgb2ycbcr(sampleSrc(uv + offs[i], maxValidV)).x;
+                float mult = (i < 4) ? wideW : (wideW * 0.65);
+                float wo = exp(-((ov - cY) * (ov - cY)) * inv2sL) * mult;
+                sumY += ov * wo;
+                wSumY += wo;
+            }
+        }
+        float denoiseMix = clamp(effLumaDenoise * flatMask * 0.88, 0.0, 0.86);
+        finalY = mix(cY, sumY / wSumY, denoiseMix);
+    }
+
+    float preLtmY = finalY;
+
+    // 2b. XydriCamX HDR+ Multi-Scale Bilateral Local Tone Mapping & Clarity (lib_Clarity = 1.25)
+    if (hdrPlusStr > 0.01) {
+        vec2 sWide1 = nativeStep * 4.5;
+        vec2 sWide2 = nativeStep * 9.5;
+        float inv2sLtm = 1.0 / (2.0 * 0.16 * 0.16);
+        float sumBase = finalY * 1.25;
+        float wBase = 1.25;
+
+        vec2 lOffs[8] = vec2[8](
+            vec2(0.0, -sWide1.y), vec2(0.0, sWide1.y), vec2(-sWide1.x, 0.0), vec2(sWide1.x, 0.0),
+            vec2(-sWide2.x, -sWide2.y), vec2(sWide2.x, -sWide2.y), vec2(-sWide2.x, sWide2.y), vec2(sWide2.x, sWide2.y)
+        );
+        for (int i = 0; i < 8; ++i) {
+            float lv = rgb2ycbcr(sampleSrc(uv + lOffs[i], maxValidV)).x;
+            float w = exp(-((lv - finalY) * (lv - finalY)) * inv2sLtm) * ((i < 4) ? 1.0 : 0.65);
+            sumBase += lv * w;
+            wBase += w;
+        }
+        float baseY = sumBase / wBase;
+        float detailY = finalY - baseY;
+
+        float shadowMask = smoothstep(0.02, 0.08, baseY) * (1.0 - smoothstep(0.24, 0.54, baseY));
+        float liftedBase = mix(baseY, pow(max(baseY, 0.0001), 0.92), shadowMask * 0.34);
+        if (liftedBase > 0.78) {
+            float exH = liftedBase - 0.78;
+            liftedBase = 0.78 + 0.22 * (exH / (exH + 0.36));
+        }
+        // XydriCamX lib_Clarity=1.25: crisp local depth on real structures, ZERO grain lift on flat plastic!
+        float microContrastGain = 1.0 + 0.25 * (1.0 - flatMask * 0.92);
+        float ltmTarget = clamp(liftedBase + detailY * microContrastGain, 0.0, 1.0);
+        float ltmY = mix(finalY, ltmTarget, clamp(hdrPlusStr, 0.0, 1.0));
+        float ltmDelta = ltmY - finalY;
+        finalY = ltmY;
+        nbMinOpt = clamp(nbMinOpt + ltmDelta, 0.0, 1.0);
+        nbMaxOpt = clamp(nbMaxOpt + ltmDelta, 0.0, 1.0);
+    }
+
+    // 3. XydriCamX Clean Optical f/1.5 PSF Deconvolution (lib_SabreSharp=0.50, lib_SoftSharp=0.22):
+    // Strictly noise-cored so smooth beige plastic stays silky-clean while text, icons & grille look DSLR-crisp!
+    if (sabreSharp > 0.01) {
+        float edgeKeep = 1.0 - flatMask * 0.94;
+        // Band 1: Gentle sub-pixel fine edge polish (0.60 sensor-px)
+        float gaussFine = (4.0 * preLtmY + 2.0 * (yN + yS + yW + yE) + (yNW + yNE + ySW + ySE)) * 0.0625;
+        float fineDetail = preLtmY - gaussFine;
+        float fineGate = smoothstep(nf * 1.15, nf * 2.80, abs(fineDetail)) * edgeKeep;
+
+        // Band 2: Primary true f/1.5 optical PSF deconvolution (1.15 sensor-px — smooth, clean, high-acutance!)
+        float gaussOpt = (4.0 * preLtmY + 2.0 * (oN + oS + oW + oE) + (oNW + oNE + oSW + oSE)) * 0.0625;
+        float optDetail = preLtmY - gaussOpt;
+        float optGate = smoothstep(nf * 1.10, nf * 2.60, abs(optDetail)) * (1.0 - flatMask * 0.90);
+
+        // Band 3: Medium micro-clarity (2.25 sensor-px) — crisp 3D embossed logos & clean grille bars
+        vec2 sCla = nativeStep * 2.25;
+        vec2 sClaD = nativeStep * 1.60;
+        float c1 = rgb2ycbcr(sampleSrc(uv + vec2(0.0, -sCla.y), maxValidV)).x;
+        float c2 = rgb2ycbcr(sampleSrc(uv + vec2(0.0,  sCla.y), maxValidV)).x;
+        float c3 = rgb2ycbcr(sampleSrc(uv + vec2(-sCla.x, 0.0), maxValidV)).x;
+        float c4 = rgb2ycbcr(sampleSrc(uv + vec2( sCla.x, 0.0), maxValidV)).x;
+        float c5 = rgb2ycbcr(sampleSrc(uv + vec2(-sClaD.x, -sClaD.y), maxValidV)).x;
+        float c6 = rgb2ycbcr(sampleSrc(uv + vec2( sClaD.x, -sClaD.y), maxValidV)).x;
+        float c7 = rgb2ycbcr(sampleSrc(uv + vec2(-sClaD.x,  sClaD.y), maxValidV)).x;
+        float c8 = rgb2ycbcr(sampleSrc(uv + vec2( sClaD.x,  sClaD.y), maxValidV)).x;
+        float blurCla = (c1 + c2 + c3 + c4 + c5 + c6 + c7 + c8) * 0.125;
+        float claDetail = preLtmY - blurCla;
+        float claGate = smoothstep(nf * 1.40, nf * 3.40, abs(claDetail)) * (1.0 - flatMask * 0.85);
+
+        float sumBoost = fineDetail * fineGate * (sabreSharp * 0.95)
+                       + optDetail  * optGate  * (sabreSharp * 1.25)
+                       + claDetail  * claGate  * (sabreSharp * 0.34);
+
+        // Smooth photographic compression (matches LMC 8.3 silky natural edge rendering — zero gritty over-sharpen!)
+        float cap = 0.17;
+        float rawBoost = (sumBoost * cap) / (cap + abs(sumBoost));
+
+        float hiTaper = 1.0 - smoothstep(0.80, 0.98, max(finalY, nbMaxOpt)) * 0.68;
+        float negGuard = 1.0 - smoothstep(0.50, 0.88, localContrast) * 0.28;
+        float safeBoost = max(rawBoost, 0.0) * hiTaper + min(rawBoost, 0.0) * hiTaper * negGuard;
+
+        float haloPos = 0.012 + clamp(localContrast * 0.060, 0.0, 0.022);
+        float haloNeg = 0.016 + clamp(localContrast * 0.072, 0.0, 0.028);
+        finalY = clamp(finalY + safeBoost, max(0.0, nbMinOpt - haloNeg), min(1.0, nbMaxOpt + haloPos));
+    }
+
+    float chromaScale = clamp(finalY / max(cY, 0.03), 0.78, 1.24);
+    vec3 outRgb = ycbcr2rgb(vec3(finalY, cleanChroma * chromaScale));
+
+    uint r8 = uint(clamp(outRgb.r * 255.0 + 0.5, 0.0, 255.0));
+    uint g8 = uint(clamp(outRgb.g * 255.0 + 0.5, 0.0, 255.0));
+    uint b8 = uint(clamp(outRgb.b * 255.0 + 0.5, 0.0, 255.0));
+    outBuf.rgba[uint(outRow) * uint(pc.stripDims.x) + uint(ox)] = (255u << 24) | (b8 << 16) | (g8 << 8) | r8;
+}

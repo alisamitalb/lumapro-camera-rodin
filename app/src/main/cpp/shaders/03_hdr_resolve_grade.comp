@@ -1,0 +1,290 @@
+#version 450
+
+// Stage 2B: Per-Channel Wronski Resolve + Green-Clip Neutralizer + Sony LYT-600 CCM +
+// HDR+ Filmic Shoulder + LMC Shadow Depth + User Color Grade & Presets -> RGBA16F Graded Strip!
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform readonly  image2D uAccRgb;
+layout(set = 0, binding = 1, rgba16f) uniform readonly  image2D uAccW;
+layout(set = 0, binding = 2) uniform sampler2D uRefLinear;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uGradedStrip;
+
+layout(std140, set = 0, binding = 4) uniform ResolveUbo {
+    ivec4 dims;         // x=rawW, y=rawH, z=outW, w=outH
+    ivec4 stripInfo;    // x=renderY0, y=renderH, z=sensorRotation, w=mirrorX
+    vec4  cropAndGain;  // xy=cropScale, z=rawGain, w=blackFloor
+    vec4  ccmCol0;      // column 0 of 3x3 CCM (xyz)
+    vec4  ccmCol1;      // column 1 of 3x3 CCM (xyz)
+    vec4  ccmCol2;      // column 2 of 3x3 CCM (xyz)
+    ivec4 gradeFlags;   // x=presetId, y=skinGuard, z=0, w=0
+    vec4  gradeA;       // x=presetIntensity, y=tone, z=warmth, w=contrast
+    vec4  gradeB;       // x=saturation, y=vibrance, z=shadows, w=highlights
+    vec4  gradeC;       // x=grain, y=vignette, z=timeSeed, w=0
+} ubo;
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+vec3 rgb2hsv(vec3 c) {
+    vec4 K = vec4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    vec4 p = mix(vec4(c.bg, K.wz), vec4(c.gb, K.xy), step(c.b, c.g));
+    vec4 q = mix(vec4(p.xyw, c.r), vec4(c.r, p.yzx), step(p.x, c.r));
+    float d = q.x - min(q.w, q.y);
+    float e = 1.0e-10;
+    return vec3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+vec3 hsv2rgb(vec3 c) {
+    vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+    vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+    return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+
+vec3 applySkinToneGuard(vec3 c) {
+    vec3 hsv = rgb2hsv(clamp(c, 0.0, 1.0));
+    float skinMask = (1.0 - smoothstep(0.04, 0.10, hsv.x)) * smoothstep(0.015, 0.035, hsv.x)
+                   * smoothstep(0.18, 0.45, hsv.y) * smoothstep(0.22, 0.55, hsv.z);
+    hsv.x = fract(hsv.x + skinMask * 0.006);
+    hsv.y *= (1.0 - skinMask * 0.08);
+    return clamp(hsv2rgb(hsv), 0.0, 1.0);
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+vec3 applyPreset(vec3 c, int id) {
+    float y = luma(c);
+    if (id == 1) {
+        vec3 hsv = rgb2hsv(c);
+        float isSkin = (1.0 - smoothstep(0.04, 0.12, hsv.x)) * (1.0 - smoothstep(0.92, 0.98, hsv.x));
+        float boost = mix(1.18, 1.03, isSkin);
+        vec3 sat = mix(vec3(y), c, boost);
+        sat = (sat - 0.5) * 1.06 + 0.5;
+        return clamp(sat, 0.0, 1.0);
+    } else if (id == 2) {
+        vec3 r = (c - 0.5) * 1.18 + 0.49;
+        r = mix(vec3(luma(r)), r, 1.06);
+        return clamp(r, 0.0, 1.0);
+    } else if (id == 3) {
+        vec3 g = c * vec3(1.04, 1.02, 0.91);
+        g = pow(clamp(g, 0.0, 1.0), vec3(0.97));
+        return clamp(g, 0.0, 1.0);
+    } else if (id == 4) {
+        vec3 k = c * vec3(0.94, 1.00, 1.07);
+        k = (k - 0.5) * 1.06 + 0.5;
+        return clamp(k, 0.0, 1.0);
+    } else if (id == 5) {
+        float bw = dot(c, vec3(0.30, 0.58, 0.12));
+        bw = smoothstep(0.04, 0.96, bw);
+        bw = (bw - 0.5) * 1.24 + 0.5;
+        return vec3(clamp(bw, 0.0, 1.0));
+    } else if (id == 6) {
+        vec3 shCol = vec3(0.06, 0.23, 0.29);
+        vec3 hiCol = vec3(1.03, 0.86, 0.66);
+        vec3 split = mix(c * 0.90 + shCol * (1.0 - y) * 0.34, c * hiCol, smoothstep(0.28, 0.85, y));
+        split = (split - 0.5) * 1.14 + 0.5;
+        return clamp(split, 0.0, 1.0);
+    } else if (id == 7) {
+        vec3 p = mix(vec3(0.03, 0.025, 0.02), vec3(0.98, 0.96, 0.91), c);
+        p *= vec3(1.03, 1.02, 0.94);
+        p = mix(vec3(luma(p)), p, 0.92);
+        return clamp(p, 0.0, 1.0);
+    } else if (id == 8) {
+        vec3 f = mix(vec3(y), c, 0.86);
+        f.g *= 0.96; f.r *= 1.03; f.b *= 1.02;
+        f = (f - 0.5) * 1.16 + 0.5;
+        return clamp(f, 0.0, 1.0);
+    } else if (id == 9) {
+        vec3 a = c / (c + vec3(0.18)) * 1.15;
+        a = mix(c, a, 0.42);
+        a *= vec3(1.00, 1.01, 0.99);
+        a = (a - 0.5) * 1.08 + 0.5;
+        return clamp(a, 0.0, 1.0);
+    } else if (id == 10) {
+        vec3 n = mix(vec3(y), c, 0.62);
+        n *= vec3(0.92, 0.98, 1.06);
+        n = pow(clamp(n, 0.0, 1.0), vec3(1.14));
+        n = (n - 0.5) * 1.22 + 0.48;
+        return clamp(n, 0.0, 1.0);
+    } else if (id == 11) {
+        vec3 cy = c;
+        cy.r = pow(clamp(cy.r, 0.0, 1.0), 0.94) * 1.05;
+        cy.g = cy.g * 0.95;
+        cy.b = pow(clamp(cy.b, 0.0, 1.0), 0.88) * 1.15;
+        cy = (cy - 0.5) * 1.16 + 0.5;
+        return clamp(cy, 0.0, 1.0);
+    }
+    return c;
+}
+
+vec2 mapOutputUvToSensor(vec2 uv) {
+    vec2 outUv = (uv - 0.5) * ubo.cropAndGain.xy + 0.5;
+    if (ubo.stripInfo.w == 1) outUv.x = 1.0 - outUv.x;
+    vec2 rawF = vec2(ubo.dims.xy - ivec2(1));
+    int rot = ubo.stripInfo.z;
+    if (rot == 90)  return vec2(outUv.y * rawF.x, (1.0 - outUv.x) * rawF.y);
+    if (rot == 270) return vec2((1.0 - outUv.y) * rawF.x, outUv.x * rawF.y);
+    if (rot == 180) return vec2((1.0 - outUv.x) * rawF.x, (1.0 - outUv.y) * rawF.y);
+    return vec2(outUv.x * rawF.x, outUv.y * rawF.y);
+}
+
+vec3 linearToSrgb(vec3 lin) {
+    vec3 x = clamp(lin, 0.0, 1.0);
+    vec3 lo = x * 12.92;
+    vec3 hi = 1.055 * pow(max(x, vec3(0.00001)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), x));
+}
+
+// Exact 33-point Gamma Curve decoded from XydriCamX_V3.0-6sqigv.xml (lib_StartGamma_ldr_key)
+const float kXydriGamma33[33] = float[33](
+    0.0000, 0.0041, 0.0184, 0.0423, 0.0720, 0.1040, 0.1372, 0.1714,
+    0.2066, 0.2432, 0.2811, 0.3200, 0.3594, 0.3983, 0.4361, 0.4726,
+    0.5083, 0.5435, 0.5783, 0.6127, 0.6466, 0.6801, 0.7131, 0.7455,
+    0.7773, 0.8084, 0.8387, 0.8681, 0.8965, 0.9235, 0.9496, 0.9750, 1.0000
+);
+
+// Exact 17-point Tone Curve decoded from XydriCamX_V3.0-6sqigv.xml (lib_StartTone_ldr_key)
+const float kXydriTone17[17] = float[17](
+    0.0000, 0.0181, 0.0521, 0.0951, 0.1470, 0.2093, 0.2819, 0.3648,
+    0.4561, 0.5488, 0.6341, 0.7087, 0.7734, 0.8313, 0.8866, 0.9425, 1.0000
+);
+
+float evalGamma33(float x) {
+    float f = clamp(x, 0.0, 1.0) * 32.0;
+    int i = min(31, int(floor(f)));
+    return mix(kXydriGamma33[i], kXydriGamma33[i + 1], fract(f));
+}
+
+float evalTone17(float x) {
+    float f = clamp(x, 0.0, 1.0) * 16.0;
+    int i = min(15, int(floor(f)));
+    return mix(kXydriTone17[i], kXydriTone17[i + 1], fract(f));
+}
+
+void main() {
+    ivec2 localCoord = ivec2(gl_GlobalInvocationID.xy);
+    if (localCoord.x >= ubo.dims.z || localCoord.y >= ubo.stripInfo.y) return;
+
+    vec2 screenUv = vec2(
+        (float(localCoord.x) + 0.5) / float(ubo.dims.z),
+        (float(ubo.stripInfo.x + localCoord.y) + 0.5) / float(ubo.dims.w)
+    );
+    vec2 sensorPos = mapOutputUvToSensor(screenUv);
+    vec2 refUv = (clamp(sensorPos, vec2(0.0), vec2(ubo.dims.xy - ivec2(1))) + 0.5) / vec2(ubo.dims.xy);
+    vec3 refFallback = texture(uRefLinear, refUv).rgb;
+
+    vec3 accRgb = imageLoad(uAccRgb, localCoord).rgb;
+    vec3 accW   = imageLoad(uAccW,   localCoord).rgb;
+
+    // Wronski Color-Difference Resolve (G_sabre + merged dR/dB):
+    // Eliminates sparse-Bayer purple/green fringing on small black typography & icons while preserving full color fidelity!
+    float gVal  = (accW.g > 0.02) ? (accRgb.g / accW.g) : refFallback.g;
+    float refDr = refFallback.r - refFallback.g;
+    float refDb = refFallback.b - refFallback.g;
+    float drPhys = (accW.r > 0.01) ? (accRgb.r / accW.r) : refDr;
+    float dbPhys = (accW.b > 0.01) ? (accRgb.b / accW.b) : refDb;
+    float rConf = smoothstep(0.04, 0.35, accW.r);
+    float bConf = smoothstep(0.04, 0.35, accW.b);
+    float dr = mix(refDr, drPhys, rConf);
+    float db = mix(refDb, dbPhys, bConf);
+    float rVal = max(0.0, gVal + dr);
+    float bVal = max(0.0, gVal + db);
+
+    vec3 wbRgb = vec3(rVal, gVal, bVal);
+    if (any(isnan(wbRgb)) || any(isinf(wbRgb))) wbRgb = refFallback;
+
+    // Green-channel sensor-clip neutralizer (eliminates pink/cyan tint on clipped chrome highlights)
+    float greenClip = smoothstep(0.88, 1.04, wbRgb.g);
+    float wbPeak = max(wbRgb.r, max(wbRgb.g, wbRgb.b));
+    vec3 cleanWb = mix(wbRgb, vec3(wbPeak), greenClip);
+
+    mat3 ccm = mat3(ubo.ccmCol0.xyz, ubo.ccmCol1.xyz, ubo.ccmCol2.xyz);
+    vec3 lin = max(ccm * (cleanWb * ubo.cropAndGain.z), vec3(0.0));
+    // Exact XydriCamX V3.0 per-channel saturation scaling (pref_satcct_r=0.95, g=0.95, b=1.00)
+    // Keeps whites 100% neutral while giving natural skin/carpet color separation
+    float yC = luma(lin);
+    lin = max(vec3(yC) + (lin - vec3(yC)) * vec3(0.95, 0.95, 1.00) * 1.06, vec3(0.0));
+
+    // XydriCamX V3.0 filmic highlight compression (lib_Highlight1_n=0.875, lib_Highlight2=0.5)
+    float peak = max(lin.r, max(lin.g, lin.b));
+    if (peak > 0.72) {
+        float ex = peak - 0.72;
+        float targetPeak = 0.72 + 0.28 * (ex / (ex + 0.50));
+        lin *= (targetPeak / peak);
+        float whiteRoll = smoothstep(1.70, 3.60, peak);
+        lin = mix(lin, vec3(targetPeak), whiteRoll * 0.38);
+    }
+    lin = clamp(lin, 0.0, 1.0);
+
+    int presetId = ubo.gradeFlags.x;
+    bool isDirectLog = (presetId == 12 || presetId == 13 || presetId == 14);
+    vec3 c;
+    if (isDirectLog) {
+        vec3 logIn = lin * 1.15;
+        vec3 lg = log2(logIn * 18.0 + 0.08) / log2(18.08);
+        c = clamp(lg * 0.88 + 0.07, 0.04, 0.96);
+        c = mix(vec3(luma(c)), c, 0.85);
+    } else {
+        float yLin = luma(lin);
+        float bf = clamp(ubo.cropAndGain.w, 0.0018, 0.010);
+        float toeScale = (yLin > bf) ? ((yLin - bf) / (yLin * (1.0 - bf))) : 0.0;
+        vec3 cleanLin = lin * clamp(toeScale, 0.0, 1.0);
+        vec3 srgb = linearToSrgb(clamp(cleanLin, 0.0, 1.0));
+
+        // Exact XydriCamX V3.0 33-point Gamma Curve (crisp dark text + luminous midtones + smooth rolloff!)
+        float yS = luma(srgb);
+        float yGam = evalGamma33(yS);
+        // Blend exact XydriCamX 17-point Tone Curve (32% luma-preserving contrast matching lib_ContrastL2=0.45)
+        float yTone = mix(yGam, evalTone17(yGam), 0.32);
+        float lumaRatio = (yS > 0.0005) ? (yTone / yS) : 0.0;
+        c = clamp(srgb * lumaRatio, 0.0, 1.0);
+
+        // XydriCamX Saturation3 (1.125) chromaticity-gated vibrance (whites/beige stay pure neutral!)
+        float yV = luma(c);
+        float cSpan = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+        float colorGate = smoothstep(0.055, 0.16, cSpan);
+        float vib = 1.0 + 0.14 * colorGate * (1.0 - cSpan);
+        c = clamp(mix(vec3(yV), c, vib), 0.0, 1.0);
+    }
+
+    if (ubo.gradeFlags.y == 1 && !isDirectLog) c = applySkinToneGuard(c);
+
+    float y0 = luma(c);
+    if (abs(ubo.gradeB.z) > 0.005) c += c * (ubo.gradeB.z * 0.70 * pow(1.0 - y0, 2.2));
+    if (abs(ubo.gradeB.w) > 0.005) c += (ubo.gradeB.w * 0.35 * pow(y0, 2.2));
+    if (abs(ubo.gradeA.y) > 0.005) c = pow(clamp(c, 0.0, 1.0), vec3(pow(2.0, -ubo.gradeA.y * 0.50)));
+    if (abs(ubo.gradeA.z) > 0.005) {
+        c.r *= (1.0 + ubo.gradeA.z * 0.10);
+        c.g *= (1.0 + ubo.gradeA.z * 0.05);
+        c.b *= (1.0 - ubo.gradeA.z * 0.14);
+    }
+    if (abs(ubo.gradeA.w) > 0.005) c = (c - 0.5) * (1.0 + ubo.gradeA.w * 0.85) + 0.5;
+    c = clamp(c, 0.0, 1.0);
+
+    float y1 = luma(c);
+    float maxC = max(c.r, max(c.g, c.b));
+    float minC = min(c.r, min(c.g, c.b));
+    float vibFactor = 1.0 + ubo.gradeB.y * (1.0 - (maxC - minC));
+    c = mix(vec3(y1), c, clamp(vibFactor * (1.0 + ubo.gradeB.x), 0.0, 2.0));
+    c = clamp(c, 0.0, 1.0);
+
+    if (presetId > 0 && !isDirectLog && ubo.gradeA.x > 0.005) {
+        c = mix(c, applyPreset(c, presetId), ubo.gradeA.x);
+    }
+
+    if (ubo.gradeC.x > 0.005) {
+        float noise = (hash12(screenUv * 720.0 + vec2(ubo.gradeC.z * 17.3, ubo.gradeC.z * 31.7)) - 0.5) * ubo.gradeC.x * 0.30;
+        c = clamp(c + vec3(noise), 0.0, 1.0);
+    }
+    if (ubo.gradeC.y > 0.005) {
+        float dist = distance(screenUv, vec2(0.5));
+        float vig = 1.0 - smoothstep(0.25, 0.85, dist * (1.0 + ubo.gradeC.y * 0.6));
+        c *= mix(1.0, vig, ubo.gradeC.y);
+    }
+
+    imageStore(uGradedStrip, localCoord, vec4(clamp(c, 0.0, 1.0), 1.0));
+}
