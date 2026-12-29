@@ -110,6 +110,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -212,11 +213,16 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
 
     var sheetOpen by remember { mutableStateOf(false) }
     var activeSheetTab by remember { mutableStateOf(SheetTab.FILTERS) }
-    var activeFilterCategory by remember { mutableStateOf(FilterCategory.IPHONE) }
+    var activeFilterCategory by remember { mutableStateOf(FilterCategory.PRO_LOOKS) }
     var activeManualDial by remember { mutableStateOf(ManualDial.ISO) }
     var showSettingsModal by remember { mutableStateOf(false) }
     var zoomWheelOpen by remember { mutableStateOf(false) }
+    var videoColorStripOpen by remember { mutableStateOf(false) }
     var flipSpinCount by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(state.mode.isVideo) {
+        if (!state.mode.isVideo) videoColorStripOpen = false
+    }
 
     // iOS Focus Reticle + EV Sun state
     var focusTapPos by remember { mutableStateOf<Offset?>(null) }
@@ -261,14 +267,19 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // 1. iOS 18 Pro Top Bar (Flash · HDR+ · AWB · F · Live Pill · Timer · Settings)
+        // 1. iOS 18 Pro Top Bar (Flash · HDR+/Video Look · AWB · F · Live Pill · Timer · Settings)
         IosTopBar(
             state = state,
+            videoColorStripOpen = videoColorStripOpen,
             onToggleFlash = {
                 viewModel.playUiTap()
                 viewModel.updateControls { it.copy(flashTorch = !it.flashTorch) }
             },
             onToggleHdrPlus = { viewModel.toggleHdrPlus() },
+            onToggleVideoColorStrip = {
+                viewModel.playUiTap()
+                videoColorStripOpen = !videoColorStripOpen
+            },
             onToggleAwb = { viewModel.toggleAwb() },
             onToggleFocus = { viewModel.toggleFocusMode() },
             onCycleTimer = { viewModel.cycleTimerMode() },
@@ -478,6 +489,31 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
                     )
                 }
 
+                // Floating Video Color Profile Strip (1-tap Natural / Standard / Leica / ZEL / iPhone / Sony / Log!)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.mode.isVideo && videoColorStripOpen,
+                    enter = fadeIn(tween(180)) + slideInVertically { -it / 2 },
+                    exit = fadeOut(tween(140)) + slideOutVertically { -it / 2 },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(
+                            top = if (!state.controls.wbAuto) 94.dp else 38.dp,
+                            start = 10.dp,
+                            end = 10.dp
+                        )
+                ) {
+                    IosVideoColorStrip(
+                        state = state,
+                        onSelectProfile = { preset, naturalNeutral ->
+                            viewModel.selectVideoColorProfile(preset, naturalNeutral)
+                        },
+                        onIntensityChange = { v ->
+                            viewModel.updateGrade { it.copy(presetIntensity = v) }
+                        },
+                        onClose = { videoColorStripOpen = false }
+                    )
+                }
+
                 // iOS 18 Spring-Animated Focus Reticle + Vertical EV Sun Slider
                 focusTapPos?.let { pos ->
                     IosFocusReticle(
@@ -502,13 +538,18 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
                 }
 
                 // Minimal Frosted Toast Pill
+                val toastTopDp = when {
+                    !state.controls.wbAuto && state.mode.isVideo && videoColorStripOpen -> 166.dp
+                    !state.controls.wbAuto || (state.mode.isVideo && videoColorStripOpen) -> 108.dp
+                    else -> 40.dp
+                }
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.toastMessage != null,
                     enter = fadeIn(tween(160)) + slideInVertically { -it / 3 },
                     exit = fadeOut(tween(160)),
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = if (!state.controls.wbAuto) 94.dp else 40.dp, start = 18.dp, end = 18.dp)
+                        .padding(top = toastTopDp, start = 18.dp, end = 18.dp)
                 ) {
                     state.toastMessage?.let { msg ->
                         Surface(
@@ -852,11 +893,153 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
     }
 }
 
+private data class VideoColorOption(
+    val label: String,
+    val preset: ColorPreset,
+    val naturalNeutral: Boolean,
+    val dotHex: Long,
+)
+
+@Composable
+private fun IosVideoColorStrip(
+    state: LumaUiState,
+    onSelectProfile: (preset: ColorPreset, naturalNeutral: Boolean) -> Unit,
+    onIntensityChange: (Float) -> Unit,
+    onClose: () -> Unit,
+) {
+    val options = remember {
+        listOf(
+            VideoColorOption("Natural", ColorPreset.NATURAL, true, 0xFF30D158),
+            VideoColorOption("Standard", ColorPreset.NATURAL, false, 0xFF8E8E93),
+            VideoColorOption("Leica", ColorPreset.LEICA_LOOK, false, 0xFFC49E72),
+            VideoColorOption("ZEL", ColorPreset.ZEL_CINEMA, false, 0xFF288FA3),
+            VideoColorOption("iPhone", ColorPreset.IPHONE_PRO, false, 0xFF4A90E2),
+            VideoColorOption("Sony", ColorPreset.SONY_SCINETONE, false, 0xFFD4A49A),
+            VideoColorOption("Log", ColorPreset.APPLE_LOG, false, 0xFF9DA3AE),
+        )
+    }
+
+    val g = state.grade
+    Surface(
+        color = GlassDark,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(0.7.dp, DividerLine),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    options.forEach { opt ->
+                        val selected = if (opt.preset == ColorPreset.NATURAL) {
+                            g.preset == ColorPreset.NATURAL && g.videoNaturalProfile == opt.naturalNeutral
+                        } else {
+                            g.preset == opt.preset
+                        }
+                        val bg by animateColorAsState(if (selected) IosYellowSoft else CardBg, label = "vcBg")
+                        val brd by animateColorAsState(if (selected) IosYellow else DividerLine, label = "vcBrd")
+                        Surface(
+                            color = bg,
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(0.8.dp, brd),
+                            modifier = Modifier
+                                .height(30.dp)
+                                .clickable { onSelectProfile(opt.preset, opt.naturalNeutral) }
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(opt.dotHex))
+                                )
+                                Text(
+                                    text = opt.label,
+                                    color = if (selected) IosYellow else TextMain,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                    }
+                }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(26.dp)
+                        .clip(CircleShape)
+                        .background(CardBg)
+                        .clickable(onClick = onClose)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "إغلاق",
+                        tint = TextMuted,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+
+            if (g.preset != ColorPreset.NATURAL && g.preset.category != FilterCategory.LOG) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = g.preset.shortName,
+                        color = IosYellow,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Slider(
+                        value = g.presetIntensity,
+                        onValueChange = onIntensityChange,
+                        valueRange = 0.25f..1.0f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = IosYellow,
+                            activeTrackColor = IosYellow,
+                            inactiveTrackColor = DividerLine
+                        ),
+                        modifier = Modifier.weight(1f).height(24.dp)
+                    )
+                    Text(
+                        text = "${(g.presetIntensity * 100).roundToInt()}%",
+                        color = TextMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun IosTopBar(
     state: LumaUiState,
+    videoColorStripOpen: Boolean,
     onToggleFlash: () -> Unit,
     onToggleHdrPlus: () -> Unit,
+    onToggleVideoColorStrip: () -> Unit,
     onToggleAwb: () -> Unit,
     onToggleFocus: () -> Unit,
     onCycleTimer: () -> Unit,
@@ -875,7 +1058,7 @@ private fun IosTopBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        // Start group: Flash · HDR+ · AWB · F
+        // Start group: Flash · HDR+/VideoColor · AWB · F
         Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
             IosCircleIconButton(
                 active = state.controls.flashTorch,
@@ -907,6 +1090,41 @@ private fun IosTopBar(
                         Text(
                             text = "HDR+",
                             color = if (hdrPlusActive) IosYellow else TextMuted,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            } else {
+                val vcLabel = when {
+                    state.grade.preset == ColorPreset.NATURAL && state.grade.videoNaturalProfile -> "NAT"
+                    state.grade.preset == ColorPreset.NATURAL -> "STD"
+                    state.grade.preset == ColorPreset.APPLE_LOG ||
+                        state.grade.preset == ColorPreset.SONY_SLOG3 ||
+                        state.grade.preset == ColorPreset.FLAT_LOG -> "LOG"
+                    else -> state.grade.preset.shortName
+                }
+                val vcHighlight = videoColorStripOpen ||
+                    state.grade.preset != ColorPreset.NATURAL ||
+                    state.grade.videoNaturalProfile
+                val vcBg by animateColorAsState(if (vcHighlight) IosYellowSoft else CardBg, label = "vcPillBg")
+                val vcBorder by animateColorAsState(if (vcHighlight) IosYellow else DividerLine, label = "vcPillBorder")
+                Surface(
+                    color = vcBg,
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(0.8.dp, vcBorder),
+                    modifier = Modifier
+                        .height(30.dp)
+                        .clickable(onClick = onToggleVideoColorStrip)
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 7.dp)
+                    ) {
+                        Text(
+                            text = vcLabel,
+                            color = if (vcHighlight) IosYellow else TextMuted,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.ExtraBold,
                             fontFamily = FontFamily.Monospace
@@ -1440,14 +1658,6 @@ private fun IosShutterButton(
         animationSpec = tween(180),
         label = "shutterColor"
     )
-    val spinTransition = rememberInfiniteTransition(label = "hdrSpin")
-    val spinAngle by spinTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
-        label = "hdrSpinAngle"
-    )
-
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
@@ -1457,15 +1667,7 @@ private fun IosShutterButton(
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
     ) {
         if (isProcessing) {
-            Canvas(modifier = Modifier.fillMaxSize().padding(2.dp)) {
-                drawArc(
-                    color = IosYellow,
-                    startAngle = spinAngle,
-                    sweepAngle = 115f,
-                    useCenter = false,
-                    style = Stroke(width = 3.8.dp.toPx(), cap = StrokeCap.Round)
-                )
-            }
+            ShutterLoadingArc()
         }
         Box(
             modifier = Modifier
@@ -1473,6 +1675,32 @@ private fun IosShutterButton(
                 .scale(pressScale)
                 .clip(RoundedCornerShape(innerCorner))
                 .background(innerColor)
+        )
+    }
+}
+
+@Composable
+private fun ShutterLoadingArc() {
+    val spinTransition = rememberInfiniteTransition(label = "hdrSpin")
+    val spinAngle by spinTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
+        label = "hdrSpinAngle"
+    )
+    // Reading spinAngle strictly inside graphicsLayer skips Composition/Layout/Draw and rotates on RenderThread
+    Canvas(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(2.dp)
+            .graphicsLayer { rotationZ = spinAngle }
+    ) {
+        drawArc(
+            color = IosYellow,
+            startAngle = 0f,
+            sweepAngle = 115f,
+            useCenter = false,
+            style = Stroke(width = 3.8.dp.toPx(), cap = StrokeCap.Round)
         )
     }
 }
@@ -1544,9 +1772,14 @@ private fun FiltersTabContent(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 FilterCategory.entries.forEach { cat ->
                     CleanChip(cat.labelAr, selectedCategory == cat) { onSelectCategory(cat) }
                 }
@@ -1971,7 +2204,7 @@ private fun CleanSettingsDialog(
                             border = BorderStroke(0.6.dp, IosYellow.copy(alpha = 0.6f))
                         ) {
                             Text(
-                                "v13.6",
+                                "v14.0.1",
                                 color = IosYellow,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
@@ -1996,6 +2229,9 @@ private fun CleanSettingsDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        CleanSwitchRow("ألوان فيديو طبيعية افتراضياً (Natural)", state.grade.videoNaturalProfile) { v ->
+                            viewModel.updateGrade { it.copy(videoNaturalProfile = v) }
+                        }
                         CleanSwitchRow("HDR+ المحسن (LTM + تعدد التعريض)", state.controls.hdrPlusEnhanced) { v ->
                             viewModel.updateControls { it.copy(hdrPlusEnhanced = v) }
                         }
@@ -2027,7 +2263,7 @@ private fun CleanSettingsDialog(
                 ) {
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = if (state.rootStatus.rootGranted) "Phase 3 Vulkan 1.3 Compute · Root: ${state.rootStatus.suManager} ✓" else "Phase 3 Vulkan 1.3 Compute & NDK AHB",
+                            text = if (state.rootStatus.rootGranted) "Phase 4 Vulkan 1.3 Compute · Root: ${state.rootStatus.suManager} ✓" else "Phase 4 Vulkan 1.3 Compute (Zero-Copy AHB)",
                             color = if (state.rootStatus.rootGranted) IosGreen else IosYellow,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -2051,17 +2287,11 @@ private fun CleanSettingsDialog(
                             fontFamily = FontFamily.Monospace,
                         )
                         Text(
-                            text = "USE_LEGACY_GL_STILLS=${state.useLegacyGlStills} · NDK_RAW16_RING=${state.useNativeRawRing}",
+                            text = "Pipeline: NDK AHB RAW16 + NEON IC-LK -> Vulkan 1.3 (50MP · Night · DNG · 3DLUT)",
                             color = TextMuted,
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
                         )
-                        CleanSwitchRow("Vulkan 1.3 Compute (Zero-Copy AHB)", !state.useLegacyGlStills) { enabled ->
-                            viewModel.setUseLegacyGlStills(!enabled)
-                        }
-                        CleanSwitchRow("NDK Zero-Copy Ring + NEON Align", state.useNativeRawRing) { enabled ->
-                            viewModel.setUseNativeRawRing(enabled)
-                        }
                         if (state.rootStatus.lastActionLog.isNotBlank()) {
                             Text(state.rootStatus.lastActionLog, color = TextMuted, fontSize = 10.sp)
                         }

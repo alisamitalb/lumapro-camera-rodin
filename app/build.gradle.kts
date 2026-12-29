@@ -13,14 +13,8 @@ android {
         applicationId = "com.lumapro.camera"
         minSdk = 28
         targetSdk = 35
-        versionCode = 40
-        versionName = "13.9.0"
-
-        // Phase 3 bring-up cutover flags: USE_LEGACY_GL_STILLS=false enables zero-copy AHB Vulkan 1.3 Compute
-        // + zero-heap streaming JPEG by default, while keeping LegacyGlStillPipeline intact as runtime fallback
-        // until Gate A/B passes on rodin (then delete legacy GL still shaders in Phase 4).
-        buildConfigField("boolean", "USE_LEGACY_GL_STILLS", "false")
-        buildConfigField("boolean", "USE_NATIVE_RAW_RING", "true")
+        versionCode = 42
+        versionName = "14.0.1"
 
         ndk {
             abiFilters += "arm64-v8a"

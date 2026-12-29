@@ -122,9 +122,12 @@ void main() {
     // so diagonal strokes like 'N' preserve smooth along-edge anti-aliasing while 'R' loops stay sharp!
     float trueCorner = ridge * (1.0 - aniso * 0.75);
 
-    float refTight = (passMode == 3) ? 0.92 : 1.00;
-    float sigPerp = mix(0.40, 0.25, edgeOrRidge) * refTight;
-    float sigPara = mix(mix(0.40, 0.56, aniso), 0.36, trueCorner) * refTight;
+    float isUpscale = smoothstep(1.05, 1.85, ubo.cropAndGain.w);
+    float refTight = (passMode == 3) ? mix(0.92, 0.90, isUpscale) : 1.00;
+    // Slightly tighter cross-edge splat on upscaled 50MP super-res frames while keeping along-edge sigPara smooth (0.56)
+    // so diagonal letters stay clean and flat surfaces keep full multi-frame denoise!
+    float sigPerp = mix(0.39, mix(0.245, 0.218, isUpscale), edgeOrRidge) * refTight;
+    float sigPara = mix(mix(0.40, 0.56, aniso), 0.35, trueCorner) * refTight;
     float inv2Perp = 0.5 / (sigPerp * sigPerp);
     float inv2Para = 0.5 / (sigPara * sigPara);
 

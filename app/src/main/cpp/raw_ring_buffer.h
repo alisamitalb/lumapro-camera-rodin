@@ -77,6 +77,7 @@ struct FinalizedNativeBurst {
     int height = 0;
     int refIso = 100;
     int64_t refExposureNs = 16000000;
+    int64_t refTimestampNs = 0;
     bool hadHighlightBracket = false;
     AutoExposureStats aeStats;
     int totalReceived = 0;
@@ -102,7 +103,10 @@ struct NativeVulkanDevelopSummary {
     int outHeight = 0;
     int refIso = 100;
     int64_t refExposureNs = 16000000;
+    int64_t refTimestampNs = 0;
     bool hadHighlightBracket = false;
+    bool dngRaw16Written = false;
+    bool usedCustomLut = false;
     int keptFrames = 0;
     int zeroCopyAhbFrames = 0;
     double alignDurationMs = 0.0;
@@ -134,6 +138,7 @@ public:
     bool startBurst(
         int targetCount,
         bool usesShasta,
+        bool isNightMode,
         int cfaPattern,
         float blackLevel,
         float whiteLevel,
@@ -148,18 +153,13 @@ public:
     int getBurstReceivedCount() const;
     int getBurstKeptCount() const;
 
-    bool finalizeSabreBurst(
-        int lscCols,
-        int lscRows,
-        const float* lscRgba,
-        FinalizedNativeBurst& outBurst);
-
     /**
-     * Phase 3 End-to-End Zero-Copy Pipeline:
+     * Phase 4 Unified End-to-End Zero-Copy Pipeline (Photo 50MP/12MP, Night Mode RAW, RAW+DNG, 3D LUT):
      * 1) Runs 4-thread ARMv9 NEON 4-Level Pyramid IC-LK alignment on active burst slots,
-     * 2) Unlocks AHardwareBuffers immediately so Mali-G720 can import them zero-copy as VK_FORMAT_R16_UINT,
-     * 3) Dispatches Vulkan 1.3 Compute strips -> Streaming Q98 4:4:4 JPEG directly to `outFd`,
-     * 4) Immediately releases all AImage* slots back to AImageReader (0 Java Heap, 0 OOM!).
+     * 2) Optionally packs the sharpest Lucky-Imaging Reference RAW16 directly into caller's DirectByteBuffer for DNG,
+     * 3) Unlocks AHardwareBuffers immediately so Mali-G720 imports them zero-copy as VK_FORMAT_R16_UINT,
+     * 4) Dispatches Vulkan 1.3 Compute strips (with optional 3D .cube LUT & Night LTM) -> Streaming Q98 JPEG to `outFd`,
+     * 5) Immediately releases all AImage* slots back to AImageReader (0 MB Java Bitmap Heap, 0 OOM!).
      */
     NativeVulkanDevelopSummary finalizeAndDevelopVulkan(
         const float blackLevel4[4],
@@ -174,15 +174,23 @@ public:
         float zoomRatio,
         float upscaleFactor,
         const VkGradeParams& grade,
+        uint8_t* outDngRaw16Dst,
+        size_t outDngRaw16Capacity,
         int outFd);
 
-    void releaseBurst(uint64_t burstId);
     void shutdown();
 
 private:
     NativeRawRing() = default;
     static void onImageAvailableStatic(void* context, AImageReader* reader);
     void onImageAvailable(AImageReader* reader);
+
+    bool finalizeSabreBurstInternal(
+        int lscCols,
+        int lscRows,
+        const float* lscRgba,
+        FinalizedNativeBurst& outBurst,
+        std::vector<RawRingSlot>& outLockedSlots);
 
     AImageReader* reader_ = nullptr;
     ANativeWindow* window_ = nullptr;
@@ -196,6 +204,7 @@ private:
     bool burstActive_ = false;
     int targetCount_ = 0;
     bool usesShasta_ = false;
+    bool isNightMode_ = false;
     int cfaPattern_ = 3;
     float blackLevel_ = 64.0f;
     float whiteLevel_ = 1023.0f;
@@ -207,8 +216,6 @@ private:
     int evictedCount_ = 0;
     std::vector<RawRingSlot> activeSlots_;
     std::unordered_map<int64_t, BurstFrameMeta> pendingMetaByTs_;
-
-    std::unordered_map<uint64_t, std::vector<RawRingSlot>> inFlightBursts_;
 };
 
 } // namespace lumapro

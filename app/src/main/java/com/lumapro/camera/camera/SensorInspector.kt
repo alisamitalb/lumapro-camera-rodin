@@ -115,8 +115,7 @@ data class DeviceHalReport(
     val device: String,
     val androidRelease: String,
     val sdkInt: Int,
-    val compileUseLegacyGlStills: Boolean,
-    val runtimeUseLegacyGlStills: Boolean,
+    val activeStillBackend: String,
     val vulkan: VulkanSystemCapabilities,
     val cameras: List<CameraHalCapabilities>,
 ) {
@@ -369,8 +368,7 @@ object SensorInspector {
             device = Build.DEVICE,
             androidRelease = Build.VERSION.RELEASE,
             sdkInt = Build.VERSION.SDK_INT,
-            compileUseLegacyGlStills = StillPipelineFlags.COMPILE_TIME_USE_LEGACY_GL_STILLS,
-            runtimeUseLegacyGlStills = StillPipelineFlags.useLegacyGlStills,
+            activeStillBackend = VulkanComputeStillPipeline().activePipelineLabel(),
             vulkan = vulkanCaps,
             cameras = cameraCaps,
         )
@@ -383,15 +381,12 @@ object SensorInspector {
 
     fun formatHalReportText(report: DeviceHalReport): String = buildString {
         appendLine("=====================================================================")
-        appendLine("LumaPro Phase 3 — Runtime Camera2 HAL, NDK Ring & Vulkan 1.3 Compute")
+        appendLine("LumaPro Phase 4 — Camera2 HAL, NDK AHB Ring & Vulkan 1.3 Compute")
         appendLine("=====================================================================")
         appendLine("Device       : ${report.manufacturer} ${report.model} (${report.device})")
         appendLine("Android      : ${report.androidRelease} (API ${report.sdkInt})")
-        appendLine(
-            "Cutover Flags: BuildConfig.USE_LEGACY_GL_STILLS=${report.compileUseLegacyGlStills}, " +
-                "runtime=${report.runtimeUseLegacyGlStills}, USE_NATIVE_RAW_RING=${StillPipelineFlags.useNativeRawRing}"
-        )
-        appendLine("Active Path  : ${StillPipelineFlags.activeStillBackendLabel()}")
+        appendLine("Active Path  : ${report.activeStillBackend}")
+        appendLine("Legacy GL    : REMOVED (Phase 4 cutover complete)")
         appendLine("Native Lib   : loaded=${NativeRawPipeline.isNativeLoaded}${NativeRawPipeline.loadError?.let { " err=$it" } ?: ""}")
         appendLine("Vulkan Engine: ${NativeRawPipeline.getVulkanEngineSummary()}")
         appendLine("ABIs         : ${report.vulkan.supportedAbis.joinToString(", ")}")
@@ -502,9 +497,8 @@ object SensorInspector {
         root.put("device", report.device)
         root.put("androidRelease", report.androidRelease)
         root.put("sdkInt", report.sdkInt)
-        root.put("compileUseLegacyGlStills", report.compileUseLegacyGlStills)
-        root.put("runtimeUseLegacyGlStills", report.runtimeUseLegacyGlStills)
-        root.put("useNativeRawRing", StillPipelineFlags.useNativeRawRing)
+        root.put("activeStillBackend", report.activeStillBackend)
+        root.put("legacyGlStillsRemoved", true)
         root.put("nativeLibLoaded", NativeRawPipeline.isNativeLoaded)
         root.put("vulkanComputeReady", NativeRawPipeline.isVulkanComputeReady())
         root.put("vulkanEngineSummary", NativeRawPipeline.getVulkanEngineSummary())

@@ -40,6 +40,8 @@ struct VkGradeParams {
     float grain = 0.0f;
     float vignette = 0.0f;
     float timeSeed = 1.0f;
+    bool applyCustomLut = false;
+    float lutIntensity = 0.0f;
 };
 
 struct VkDevelopRequest {
@@ -58,6 +60,7 @@ struct VkDevelopRequest {
     float blackFloor = 0.003f;
     int iso = 200;
     bool hdrPlusEnhanced = true;
+    bool isNightMode = false;
     int sensorRotation = 90;
     bool mirrorX = false;
     float zoomRatio = 1.0f;
@@ -78,6 +81,7 @@ struct VkDevelopOutput {
     double jpegDurationMs = 0.0;
     int zeroCopyAhbFrames = 0;
     int totalFrames = 0;
+    bool usedCustomLut = false;
     std::vector<uint8_t> thumbRgba160; // 160 * 160 * 4 bytes
     std::string errorMsg;
 };
@@ -89,6 +93,13 @@ public:
     bool ensureInitialized();
     bool isAvailable();
     std::string deviceSummary();
+
+    /**
+     * Uploads or clears a persistent 3D .cube LUT (17/33/65-cube packed RGB8) as a hardware-filtered
+     * VK_IMAGE_TYPE_3D (VK_FORMAT_R8G8B8A8_UNORM) texture on Mali-G720 for 03_hdr_resolve_grade.comp.
+     */
+    void setCustomLut3D(int size, const uint8_t* rgbBytes, size_t rgbByteCount);
+    bool hasCustomLut();
 
     /**
      * Develops a multi-frame RAW16 burst entirely on Vulkan 1.3 Compute (importing AHardwareBuffers
@@ -125,6 +136,9 @@ private:
     bool createImage2D(
         uint32_t width, uint32_t height, VkFormat format, VkImageUsageFlags usage,
         ImageAlloc& out);
+    bool createImage3D(
+        uint32_t size, VkFormat format, VkImageUsageFlags usage,
+        ImageAlloc& out);
     void destroyImage(ImageAlloc& img);
 
     bool createBuffer(
@@ -140,6 +154,7 @@ private:
         bool& usedZeroCopyAhb);
 
     bool uploadLscImage(int cols, int rows, const float* rgba, ImageAlloc& outImg);
+    bool syncCustomLut3DUnlocked();
 
     bool beginCmd();
     bool submitAndWait();
@@ -176,6 +191,13 @@ private:
 
     VkSampler linearSampler_ = VK_NULL_HANDLE;
     VkSampler nearestSampler_ = VK_NULL_HANDLE;
+
+    ImageAlloc lut3DImg_;
+    int lut3DGpuSize_ = 0;
+    int pendingLutSize_ = 0;
+    std::vector<uint8_t> pendingLutRgba_;
+    bool lutDirty_ = true;
+    bool hasCustomLut_ = false;
 
     VkDescriptorSetLayout dslDemosaic_ = VK_NULL_HANDLE;
     VkPipelineLayout plDemosaic_ = VK_NULL_HANDLE;

@@ -19,7 +19,6 @@ import com.lumapro.camera.camera.NativeRawPipeline
 import com.lumapro.camera.camera.RodinRootHalBridge
 import com.lumapro.camera.camera.RootHalStatus
 import com.lumapro.camera.camera.SensorInspector
-import com.lumapro.camera.camera.StillPipelineFlags
 import com.lumapro.camera.gl.CinemaGlEngine
 import com.lumapro.camera.gl.CubeLutParser
 import com.lumapro.camera.model.AspectRatioMode
@@ -70,8 +69,6 @@ data class LumaUiState(
     val halSummary: String = "جاري فحص قدرات Camera2 HAL...",
     val nativeVulkanSummary: String = "جاري فحص Vulkan 1.3 NDK...",
     val vulkanEngineSummary: String = "جاري تهيئة Vulkan 1.3 Compute...",
-    val useLegacyGlStills: Boolean = StillPipelineFlags.COMPILE_TIME_USE_LEGACY_GL_STILLS,
-    val useNativeRawRing: Boolean = StillPipelineFlags.COMPILE_TIME_USE_NATIVE_RAW_RING,
     val autoRootBoostOnRec: Boolean = true,
     val isRecording: Boolean = false,
     val isProcessingPhoto: Boolean = false,
@@ -92,21 +89,11 @@ class LumaViewModel(application: Application) : AndroidViewModel(application) {
         enabled = prefs.getBoolean("camera_sounds_enabled", true)
     }
 
-    init {
-        StillPipelineFlags.useLegacyGlStills = prefs.getBoolean(
-            "use_legacy_gl_stills_v3",
-            StillPipelineFlags.COMPILE_TIME_USE_LEGACY_GL_STILLS
-        )
-        StillPipelineFlags.useNativeRawRing = prefs.getBoolean(
-            "use_native_raw_ring",
-            StillPipelineFlags.COMPILE_TIME_USE_NATIVE_RAW_RING
-        )
-    }
-
     private val _uiState = MutableStateFlow(
         LumaUiState(
-            useLegacyGlStills = StillPipelineFlags.useLegacyGlStills,
-            useNativeRawRing = StillPipelineFlags.useNativeRawRing,
+            grade = ColorGradeParams(
+                videoNaturalProfile = prefs.getBoolean("video_natural_profile", true),
+            ),
             controls = ManualCameraControls(
                 rawBurstFrames = prefs.getInt(
                     "raw_burst_frames",
@@ -166,6 +153,7 @@ class LumaViewModel(application: Application) : AndroidViewModel(application) {
             onBusyChanged = { busy -> _uiState.update { it.copy(isProcessingPhoto = busy) } }
         )
         glEngine.updateGradeParams(_uiState.value.grade)
+        glEngine.setVideoMode(_uiState.value.mode.isVideo)
         glEngine.setHistogramEnabled(_uiState.value.controls.showHistogram)
         refreshLenses()
         refreshFreeStorage()
@@ -284,6 +272,12 @@ class LumaViewModel(application: Application) : AndroidViewModel(application) {
             }
             val nextGrade = when (mode) {
                 CameraMode.CINEMA_LOG -> s.grade.copy(preset = ColorPreset.APPLE_LOG, presetIntensity = 1.0f)
+                CameraMode.VIDEO -> if (s.grade.preset.category.name == "LOG") {
+                    s.grade.copy(
+                        preset = ColorPreset.NATURAL,
+                        videoNaturalProfile = prefs.getBoolean("video_natural_profile", true),
+                    )
+                } else s.grade
                 else -> if (s.grade.preset.category.name == "LOG") s.grade.copy(preset = ColorPreset.NATURAL) else s.grade
             }
             val nextFps = when (mode) {
@@ -292,6 +286,7 @@ class LumaViewModel(application: Application) : AndroidViewModel(application) {
                 else -> s.videoFps
             }
 
+            glEngine.setVideoMode(mode.isVideo)
             glEngine.updateGradeParams(nextGrade)
             cameraController.updateModeOrFormat(
                 mode = mode,
@@ -497,8 +492,33 @@ class LumaViewModel(application: Application) : AndroidViewModel(application) {
     fun updateGrade(transform: (ColorGradeParams) -> ColorGradeParams) {
         _uiState.update { s ->
             val updated = transform(s.grade)
+            if (updated.videoNaturalProfile != s.grade.videoNaturalProfile) {
+                prefs.edit().putBoolean("video_natural_profile", updated.videoNaturalProfile).apply()
+            }
             glEngine.updateGradeParams(updated)
             s.copy(grade = updated)
+        }
+    }
+
+    fun selectVideoColorProfile(preset: ColorPreset, naturalNeutral: Boolean) {
+        soundEngine.playUiTap()
+        updateGrade { g ->
+            g.copy(
+                preset = preset,
+                videoNaturalProfile = if (preset == ColorPreset.NATURAL) naturalNeutral else g.videoNaturalProfile,
+                presetIntensity = if (preset == ColorPreset.NATURAL) g.presetIntensity else 0.90f,
+            )
+        }
+    }
+
+    fun toggleVideoNaturalProfile() {
+        soundEngine.playUiTap()
+        updateGrade { g ->
+            if (g.preset != ColorPreset.NATURAL) {
+                g.copy(preset = ColorPreset.NATURAL, videoNaturalProfile = true)
+            } else {
+                g.copy(videoNaturalProfile = !g.videoNaturalProfile)
+            }
         }
     }
 
@@ -526,11 +546,13 @@ class LumaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val lut = withContext(Dispatchers.IO) {
-                    CubeLutParser.parseFromUri(getApplication(), uri)
+                    CubeLutParser.parseFromUri(getApplication(), uri).also { parsed ->
+                        NativeRawPipeline.setVulkanCustomLut3D(parsed)
+                    }
                 }
                 glEngine.loadCustomLut(lut)
                 updateGrade { it.copy(activeLutName = lut.name, lutIntensity = 0.85f) }
-                _uiState.update { it.copy(toastMessage = "تم تفعيل LUT: ${lut.name} ✓") }
+                _uiState.update { it.copy(toastMessage = "تم تفعيل 3D LUT (Vulkan + Live): ${lut.name} ✓") }
             } catch (e: Exception) {
                 _uiState.update { it.copy(toastMessage = "خطأ في ملف LUT: ${e.message}") }
             }
@@ -539,6 +561,9 @@ class LumaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearCustomLut() {
         glEngine.loadCustomLut(null)
+        viewModelScope.launch(Dispatchers.IO) {
+            NativeRawPipeline.setVulkanCustomLut3D(null)
+        }
         updateGrade { it.copy(activeLutName = null) }
     }
 
@@ -712,39 +737,16 @@ class LumaViewModel(application: Application) : AndroidViewModel(application) {
             val vkEngine = NativeRawPipeline.getVulkanEngineSummary()
             withContext(Dispatchers.Main) {
                 val cm = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cm?.setPrimaryClip(ClipData.newPlainText("LumaPro Phase 3 HAL & Vulkan Report", text))
+                cm?.setPrimaryClip(ClipData.newPlainText("LumaPro Phase 4 HAL & Vulkan Report", text))
             }
             _uiState.update {
                 it.copy(
                     halSummary = halReport.compactBadgeSummary(),
                     nativeVulkanSummary = vkSummary,
                     vulkanEngineSummary = vkEngine,
-                    toastMessage = "تم نسخ تقرير Phase 3 HAL + Vulkan بالكامل (${text.length} حرف) ✓"
+                    toastMessage = "تم نسخ تقرير Phase 4 HAL + Vulkan بالكامل (${text.length} حرف) ✓"
                 )
             }
-        }
-    }
-
-    fun setUseNativeRawRing(enabled: Boolean) {
-        StillPipelineFlags.useNativeRawRing = enabled
-        prefs.edit().putBoolean("use_native_raw_ring", enabled).apply()
-        cameraController.reopenSessionForPipelineToggle()
-        _uiState.update {
-            it.copy(
-                useNativeRawRing = enabled,
-                toastMessage = StillPipelineFlags.activeStillBackendLabel()
-            )
-        }
-    }
-
-    fun setUseLegacyGlStills(enabled: Boolean) {
-        StillPipelineFlags.useLegacyGlStills = enabled
-        prefs.edit().putBoolean("use_legacy_gl_stills_v3", enabled).apply()
-        _uiState.update {
-            it.copy(
-                useLegacyGlStills = enabled,
-                toastMessage = StillPipelineFlags.activeStillBackendLabel()
-            )
         }
     }
 

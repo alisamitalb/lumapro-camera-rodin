@@ -2,15 +2,16 @@ package com.lumapro.camera.camera
 
 import android.view.Surface
 import androidx.annotation.Keep
+import com.lumapro.camera.model.CustomLutInfo
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
 
 /**
- * Phase 2 JNI Bridge to `liblumapro_native.so` (C++20, arm64-v8a):
+ * Phase 4 JNI Bridge to `liblumapro_native.so` (C++20, arm64-v8a):
  * - Zero-copy `AImageReader_newWithUsage(..., AIMAGE_FORMAT_RAW16, ...)` backed by DMA-BUF `AHardwareBuffer`s
  * - Online ARMv9 NEON Green Laplacian sharpness eviction (keeps sharpest frames without BufferQueue stall)
  * - 4-thread ARMv9 NEON 4-Level Gaussian Pyramid + Inverse-Compositional Lucas-Kanade (<0.01 px) alignment
- * - Live Vulkan 1.3 `VkPhysicalDevice` + `VK_ANDROID_external_memory_android_hardware_buffer` smoke probe
+ * - Unified Vulkan 1.3 Compute still engine for Photo 50MP/12MP, Night Mode RAW, RAW+DNG, and 3D `.cube` LUTs
+ * - Zero-heap streaming Q98 4:4:4 JPEG encoder writing directly to the MediaStore file descriptor
  */
 object NativeRawPipeline {
 
@@ -39,49 +40,16 @@ object NativeRawPipeline {
     }
 
     @Keep
-    class NativeAlignedFrame(
-        val rawBytes: ByteBuffer,
-        val rowStridePixels: Int,
-        val flowGrid: FloatArray,
-        val gainMatch: Float,
-        val isReference: Boolean,
-        val isShastaDark: Boolean,
-        val ahbFormat: Int,
-        val ahbUsageLow32: Int,
-        val mappedViaAhbLock: Boolean,
-    ) {
-        init {
-            rawBytes.order(ByteOrder.LITTLE_ENDIAN)
-        }
-    }
-
-    @Keep
-    class NativeAlignedBurst(
-        val burstId: Long,
-        val width: Int,
-        val height: Int,
-        val refIso: Int,
-        val refExposureNs: Long,
-        val hadHighlightBracket: Boolean,
-        val autoExposureGain: Float,
-        val maxHighlightGain: Float,
-        val blackFloor: Float,
-        val totalReceived: Int,
-        val keptCount: Int,
-        val evictedCount: Int,
-        val alignDurationMs: Double,
-        val mappingMode: String,
-        val frames: Array<NativeAlignedFrame>,
-    )
-
-    @Keep
     class NativeVulkanResult(
         val ok: Boolean,
         val outWidth: Int,
         val outHeight: Int,
         val refIso: Int,
         val refExposureNs: Long,
+        val refTimestampNs: Long,
         val hadHighlightBracket: Boolean,
+        val dngRaw16Written: Boolean,
+        val usedCustomLut: Boolean,
         val keptFrames: Int,
         val zeroCopyAhbFrames: Int,
         val alignDurationMs: Double,
@@ -136,10 +104,21 @@ object NativeRawPipeline {
         }
     }
 
+    fun setVulkanCustomLut3D(lut: CustomLutInfo?) {
+        if (!isNativeLoaded) return
+        try {
+            if (lut == null) {
+                nativeSetVulkanCustomLut3D(0, null)
+            } else {
+                nativeSetVulkanCustomLut3D(lut.size, lut.rgbBytes)
+            }
+        } catch (_: Throwable) {}
+    }
+
     fun createRing(
         width: Int,
         height: Int,
-        desiredMaxImages: Int = 22,
+        desiredMaxImages: Int = 24,
         listener: FrameListener? = null,
     ): Long {
         if (!isNativeLoaded) return 0L
@@ -172,6 +151,7 @@ object NativeRawPipeline {
         handle: Long,
         targetCount: Int,
         usesShasta: Boolean,
+        isNightMode: Boolean,
         cfaPattern: Int,
         blackLevel: Float,
         whiteLevel: Float,
@@ -185,6 +165,7 @@ object NativeRawPipeline {
                 handle,
                 targetCount,
                 usesShasta,
+                isNightMode,
                 cfaPattern,
                 blackLevel,
                 whiteLevel,
@@ -226,18 +207,6 @@ object NativeRawPipeline {
         }
     }
 
-    fun finalizeSabreBurst(
-        handle: Long,
-        lsc: RawBurstMerger.LensShadingData,
-    ): NativeAlignedBurst? {
-        if (!isNativeLoaded || handle == 0L) return null
-        return try {
-            nativeFinalizeSabreBurst(handle, lsc.cols, lsc.rows, lsc.rgbaGains)
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
     fun finalizeAndDevelopVulkanToFd(
         handle: Long,
         blackLevel4: FloatArray,
@@ -251,7 +220,10 @@ object NativeRawPipeline {
         upscaleFactor: Float,
         presetId: Int,
         skinGuard: Boolean,
+        applyCustomLut: Boolean,
+        lutIntensity: Float,
         gradeFloats: FloatArray,
+        outDngDirectBuf: ByteBuffer?,
         outFd: Int,
     ): NativeVulkanResult? {
         if (!isNativeLoaded || handle == 0L || outFd < 0) return null
@@ -271,7 +243,10 @@ object NativeRawPipeline {
                 upscaleFactor,
                 presetId,
                 if (skinGuard) 1 else 0,
+                applyCustomLut,
+                lutIntensity,
                 gradeFloats,
+                outDngDirectBuf,
                 outFd,
             )
         } catch (t: Throwable) {
@@ -281,7 +256,10 @@ object NativeRawPipeline {
                 outHeight = 0,
                 refIso = 100,
                 refExposureNs = 0L,
+                refTimestampNs = 0L,
                 hadHighlightBracket = false,
+                dngRaw16Written = false,
+                usedCustomLut = false,
                 keptFrames = 0,
                 zeroCopyAhbFrames = 0,
                 alignDurationMs = 0.0,
@@ -292,13 +270,6 @@ object NativeRawPipeline {
                 errorMsg = t.message ?: t.javaClass.simpleName,
             )
         }
-    }
-
-    fun releaseBurst(handle: Long, burstId: Long) {
-        if (!isNativeLoaded || burstId == 0L) return
-        try {
-            nativeReleaseBurst(handle, burstId)
-        } catch (_: Throwable) {}
     }
 
     fun destroyRing(handle: Long) {
@@ -321,6 +292,9 @@ object NativeRawPipeline {
     private external fun nativeGetVulkanEngineSummary(): String
 
     @JvmStatic
+    private external fun nativeSetVulkanCustomLut3D(size: Int, rgbBytes: ByteArray?)
+
+    @JvmStatic
     private external fun nativeCreateRawRing(
         width: Int,
         height: Int,
@@ -339,6 +313,7 @@ object NativeRawPipeline {
         handle: Long,
         targetCount: Int,
         usesShasta: Boolean,
+        isNightMode: Boolean,
         cfaPattern: Int,
         blackLevel: Float,
         whiteLevel: Float,
@@ -363,14 +338,6 @@ object NativeRawPipeline {
     private external fun nativeGetBurstReceivedCount(handle: Long): Int
 
     @JvmStatic
-    private external fun nativeFinalizeSabreBurst(
-        handle: Long,
-        lscCols: Int,
-        lscRows: Int,
-        lscRgba: FloatArray,
-    ): NativeAlignedBurst?
-
-    @JvmStatic
     private external fun nativeFinalizeAndDevelopVulkanToFd(
         handle: Long,
         blackLevel4: FloatArray,
@@ -386,12 +353,12 @@ object NativeRawPipeline {
         upscaleFactor: Float,
         presetId: Int,
         skinGuard: Int,
+        applyCustomLut: Boolean,
+        lutIntensity: Float,
         gradeFloats: FloatArray,
+        outDngDirectBuf: ByteBuffer?,
         outFd: Int,
     ): NativeVulkanResult?
-
-    @JvmStatic
-    private external fun nativeReleaseBurst(handle: Long, burstId: Long)
 
     @JvmStatic
     private external fun nativeDestroyRawRing(handle: Long)

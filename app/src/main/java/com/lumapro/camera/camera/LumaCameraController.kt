@@ -32,6 +32,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.provider.MediaStore
 import android.util.Range
 import android.util.Size
@@ -95,11 +96,15 @@ class LumaCameraController(
     private var camThread: HandlerThread? = null
     private var camHandler: Handler? = null
     private val executor = Executors.newSingleThreadExecutor()
-    private val computeExecutor = Executors.newSingleThreadExecutor()
-    private val stillPipeline: StillPipelineRouter = StillPipelineRouter(
-        legacy = LegacyGlStillPipeline(glEngine),
-        vulkan = VulkanComputeStillPipeline(),
-    )
+    private val computeExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            runnable.run()
+        }, "LumaVulkanCompute").apply {
+            isDaemon = true
+        }
+    }
+    private val stillPipeline = VulkanComputeStillPipeline()
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
@@ -108,7 +113,6 @@ class LumaCameraController(
     private var glInputSurface: Surface? = null
 
     private var jpegReader: ImageReader? = null
-    private var rawPhotoReader: ImageReader? = null
     private var nativeRawRingHandle: Long = 0L
     private var nativeRawSurface: Surface? = null
     @Volatile
@@ -136,47 +140,30 @@ class LumaCameraController(
     private var liveRawFrameCounter = 0
     private var smoothedLiveRawGain = 1.6f
 
-    // Multi-frame JPEG MFNR fallback (for non-RAW lenses like ultrawide/front)
+    // Multi-frame JPEG MFNR fallback (ONLY for non-RAW lenses)
     private val mfnrLock = Any()
     private var mfnrTargetCount = 0
     private val mfnrFrames = ArrayList<Bitmap>(4)
 
-    // Zero-OOM Off-Heap Streaming Multi-Frame Linear RAW Burst & Phase 2 NDK Zero-Copy AHardwareBuffer Ring
+    // Phase 4 Unified NDK Zero-Copy AHardwareBuffer RAW16 Ring -> Vulkan 1.3 Compute (Photo 50MP/12MP, Night RAW, RAW+DNG, 3D LUT)
     private val rawBurstLock = Any()
     private var rawBurstActive = false
-    private var rawBurstUsesNativeRing = false
     private var nativeBurstRingHandle = 0L
-    private var nativeBurstBlk = 64f
     private var nativeBurstBlk4 = floatArrayOf(64f, 64f, 64f, 64f)
-    private var nativeBurstWht = 1023f
     private var nativeBurstAwb = floatArrayOf(1f, 1f, 1f)
     private var nativeBurstCcm = FloatArray(9)
     private var nativeBurstLsc = RawBurstMerger.LensShadingData.IDENTITY
-    private var nativeBurstCfa = 3
-    private var nativeBurstHdrPlus = true
-    private var rawBurstSession: RawBurstMerger.StreamingSession? = null
-    private var sabreBurstSession: RawBurstMerger.SabreBurstSession? = null
+    private var rawBurstSize = Size(4096, 3072)
     private var rawBurstTargetCount = 0
     private var rawBurstIsNight = false
-    private var rawBurstUsesShasta = false
-    private var rawBurstUsesShadowBoost = false
     private var rawBurstUpscale = 1.0f
     private var rawBurstZoomRatio = 1.0f
     private var rawBurstSaveDng = false
-    private var rawBurstDngSaved = false
     private var rawBurstTag = "XydriRAW"
-    private val pendingRawResults = ConcurrentHashMap<Long, TotalCaptureResult>()
+    private val pendingDngResults = ConcurrentHashMap<Long, TotalCaptureResult>()
     private var rawBurstTimeoutRunnable: Runnable? = null
 
     fun activeNativeRingSummary(): String = activeNativeRingSummary
-
-    fun reopenSessionForPipelineToggle() {
-        camHandler?.post {
-            if (cameraDevice != null && !isRecording) {
-                createPreviewSession()
-            }
-        }
-    }
 
     @Volatile
     private var isRecording = false
@@ -238,6 +225,7 @@ class LumaCameraController(
             currentEncoder = encoder
             shouldOpen = glInputSurface != null
         }
+        glEngine.setVideoMode(mode.isVideo)
         if (shouldOpen) {
             startThread()
             camHandler?.post { openCurrentCamera() }
@@ -281,6 +269,7 @@ class LumaCameraController(
         currentVideoFps = videoFps
         currentVideoBitrate = videoBitrate
         currentEncoder = encoder
+        glEngine.setVideoMode(mode.isVideo)
 
         if (needsRebuild && cameraDevice != null) {
             createPreviewSession()
@@ -421,14 +410,11 @@ class LumaCameraController(
         val cancelNativeHandle: Long
         synchronized(rawBurstLock) {
             rawBurstActive = false
-            cancelNativeHandle = if (rawBurstUsesNativeRing) nativeBurstRingHandle else 0L
-            rawBurstUsesNativeRing = false
+            cancelNativeHandle = nativeBurstRingHandle
             nativeBurstRingHandle = 0L
             rawBurstTimeoutRunnable?.let { camHandler?.removeCallbacks(it) }
             rawBurstTimeoutRunnable = null
-            rawBurstSession = null
-            sabreBurstSession = null
-            pendingRawResults.clear()
+            pendingDngResults.clear()
         }
         if (cancelNativeHandle != 0L) {
             NativeRawPipeline.cancelBurst(cancelNativeHandle)
@@ -438,8 +424,6 @@ class LumaCameraController(
         captureSession = null
         try { jpegReader?.close() } catch (_: Throwable) {}
         jpegReader = null
-        try { rawPhotoReader?.close() } catch (_: Throwable) {}
-        rawPhotoReader = null
         try { nativeRawSurface?.release() } catch (_: Throwable) {}
         nativeRawSurface = null
         if (nativeRawRingHandle != 0L) {
@@ -465,11 +449,11 @@ class LumaCameraController(
             ManualCameraControls.MIN_RAW_BURST_FRAMES,
             ManualCameraControls.MAX_RAW_BURST_FRAMES
         )
-        val nativeTag = if (nativeRawRingHandle != 0L) "NDK " else ""
         val badge = when {
-            currentMode == CameraMode.NIGHT_MFNR -> "RAW ${n}x ${rawSize.width}×${rawSize.height}"
-            currentPhotoFormat == PhotoCaptureFormat.XYDRI_SUPER_RES -> "${nativeTag}Sabre 50MP ${n}x"
-            else -> "${nativeTag}Sabre 12MP ${n}x"
+            currentMode == CameraMode.NIGHT_MFNR -> "VK Night ${n}x ${rawSize.width}×${rawSize.height}"
+            currentPhotoFormat == PhotoCaptureFormat.RAW_PLUS_JPEG -> "VK DNG+JPG ${n}x"
+            currentPhotoFormat == PhotoCaptureFormat.XYDRI_SUPER_RES -> "VK Sabre 50MP ${n}x"
+            else -> "VK Sabre 12MP ${n}x"
         }
         onStreamResolutionChanged(badge)
     }
@@ -497,51 +481,47 @@ class LumaCameraController(
             val useUltra50 = currentPhotoFormat == PhotoCaptureFormat.ULTRA_50MP &&
                 lens.supportsUltraHd50Mp && lens.maxUltraHdSize != null
 
-            if (useRawComp) {
+            if (useRawComp && NativeRawPipeline.isNativeLoaded) {
                 val rawSize = lens.maxRawSize!!
-                val wantNativeRing = StillPipelineFlags.useNativeRawRing &&
-                    NativeRawPipeline.isNativeLoaded &&
-                    currentPhotoFormat != PhotoCaptureFormat.RAW_PLUS_JPEG &&
-                    currentMode != CameraMode.NIGHT_MFNR
-
-                if (wantNativeRing) {
-                    val handle = NativeRawPipeline.createRing(
-                        width = rawSize.width,
-                        height = rawSize.height,
-                        desiredMaxImages = 24,
-                        listener = NativeRawPipeline.FrameListener { receivedCount, _, targetCount ->
-                            if (receivedCount >= targetCount) {
-                                camHandler?.post { finalizeRawBurstIfReady(force = false) }
-                            }
+                val handle = NativeRawPipeline.createRing(
+                    width = rawSize.width,
+                    height = rawSize.height,
+                    desiredMaxImages = 24,
+                    listener = NativeRawPipeline.FrameListener { receivedCount, _, targetCount ->
+                        if (receivedCount >= targetCount) {
+                            camHandler?.post { finalizeRawBurstIfReady(force = false) }
                         }
-                    )
-                    val ringSurface = if (handle != 0L) NativeRawPipeline.getRingSurface(handle) else null
-                    if (handle != 0L && ringSurface != null) {
-                        nativeRawRingHandle = handle
-                        nativeRawSurface = ringSurface
-                        activeNativeRingSummary = NativeRawPipeline.getRingInfoSummary(handle)
-                        outputs.add(OutputConfiguration(ringSurface))
-                    } else {
-                        if (handle != 0L) NativeRawPipeline.destroyRing(handle)
-                        try { ringSurface?.release() } catch (_: Throwable) {}
                     }
-                }
-
-                if (nativeRawSurface == null) {
-                    activeNativeRingSummary = "Java ImageReader fallback"
-                    rawPhotoReader = ImageReader.newInstance(rawSize.width, rawSize.height, ImageFormat.RAW_SENSOR, 6).apply {
+                )
+                val ringSurface = if (handle != 0L) NativeRawPipeline.getRingSurface(handle) else null
+                if (handle != 0L && ringSurface != null) {
+                    nativeRawRingHandle = handle
+                    nativeRawSurface = ringSurface
+                    activeNativeRingSummary = NativeRawPipeline.getRingInfoSummary(handle)
+                    outputs.add(OutputConfiguration(ringSurface))
+                    emitPhotoStreamBadge(lens)
+                } else {
+                    if (handle != 0L) NativeRawPipeline.destroyRing(handle)
+                    try { ringSurface?.release() } catch (_: Throwable) {}
+                    activeNativeRingSummary = "Native RAW16 ring failed"
+                    onStatus("تعذر فتح NDK RAW16 Ring — استخدام JPEG")
+                    val jpegSize = lens.maxJpegSize
+                    onStreamResolutionChanged("${jpegSize.width}×${jpegSize.height}")
+                    jpegReader = ImageReader.newInstance(jpegSize.width, jpegSize.height, ImageFormat.JPEG, 5).apply {
                         setOnImageAvailableListener({ reader ->
                             val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
                             try {
-                                handleIncomingRawPhotoImage(img)
+                                val buf = img.planes[0].buffer
+                                val bytes = ByteArray(buf.remaining())
+                                buf.get(bytes)
+                                handleIncomingJpeg(bytes, jpegSize, false)
                             } finally {
                                 img.close()
                             }
                         }, camHandler)
                     }
-                    outputs.add(OutputConfiguration(rawPhotoReader!!.surface))
+                    outputs.add(OutputConfiguration(jpegReader!!.surface))
                 }
-                emitPhotoStreamBadge(lens)
             } else {
                 val jpegSize = if (useUltra50) lens.maxUltraHdSize!! else lens.maxJpegSize
                 onStreamResolutionChanged("${jpegSize.width}×${jpegSize.height}")
@@ -606,10 +586,6 @@ class LumaCameraController(
                             activeSessionUsesLiveRaw = false
                             currentVideoPipeline = VideoPipelineMode.GPU_LUT_LOG
                             onStatus("العدسة لا تدعم البث المباشر RAW — تم التبديل تلقائياً إلى GPU / LOG")
-                            createPreviewSession()
-                        } else if (nativeRawRingHandle != 0L) {
-                            StillPipelineFlags.useNativeRawRing = false
-                            onStatus("HAL رفض NDK AImageReader — تم التبديل تلقائياً إلى Java RAW Reader")
                             createPreviewSession()
                         } else {
                             onStatus("تعذر تهيئة هذه الدقة على العدسة")
@@ -1026,7 +1002,7 @@ class LumaCameraController(
         }
     }
 
-    // --- Photo Capture (True 8/12-Frame XydriRAW HDR+ + Shasta / 2x Super-Res / 50MP / Fallback MFNR) ---
+    // --- Photo Capture (Phase 4 Unified NDK AHB Ring -> Vulkan 1.3 Compute: 50MP/12MP/Night/DNG/3DLUT) ---
     fun capturePhoto() {
         val device = cameraDevice ?: return
         val session = captureSession ?: return
@@ -1034,7 +1010,7 @@ class LumaCameraController(
         if (currentMode.isVideo) return
 
         try {
-            if (wantsComputationalRawPhoto(lens) && (nativeRawSurface != null || rawPhotoReader != null)) {
+            if (wantsComputationalRawPhoto(lens) && nativeRawRingHandle != 0L && nativeRawSurface != null) {
                 triggerMultiFrameRawCapture(device, session)
                 return
             }
@@ -1081,6 +1057,9 @@ class LumaCameraController(
         val chars = characteristics ?: return
         val lens = currentLens ?: return
         val rawSize = lens.maxRawSize ?: return
+        val ringHandle = nativeRawRingHandle
+        val rawSurface = nativeRawSurface ?: return
+        if (ringHandle == 0L) return
 
         val baseRes = latestRepeatingResult
         // AF Convergence Guard: if autofocus is mid-scan when user taps shutter, wait 180ms for lock!
@@ -1101,28 +1080,18 @@ class LumaCameraController(
 
         val isNight = currentMode == CameraMode.NIGHT_MFNR
         val isSabreSuperRes = !isNight && currentPhotoFormat == PhotoCaptureFormat.XYDRI_SUPER_RES
-        val useGpuSabre = !isNight
         val hdrPlus = currentControls.hdrPlusEnhanced
         val frameCount = currentControls.rawBurstFrames.coerceIn(
             ManualCameraControls.MIN_RAW_BURST_FRAMES,
             ManualCameraControls.MAX_RAW_BURST_FRAMES
         )
         val useShasta = !isNight && frameCount >= 4 && currentControls.autoExposure
-        // Pure GCam HDR+ burst architecture: fast uniform exposure frames + guarded Shasta -1.85 EV (no slow blurry overexposed bracket!)
-        val useShadowBoost = false
         val upscale = if (isSabreSuperRes) 2.0f else 1.0f
         val saveDng = !isNight && currentPhotoFormat == PhotoCaptureFormat.RAW_PLUS_JPEG
 
-        val ringHandle = nativeRawRingHandle
-        val useNativeRingNow = ringHandle != 0L && nativeRawSurface != null && useGpuSabre && !saveDng
-        val rawSurface = if (useNativeRingNow) {
-            nativeRawSurface ?: return
-        } else {
-            rawPhotoReader?.surface ?: return
-        }
-
         val tag = when {
-            isNight -> "NightRAW_${frameCount}F"
+            isNight -> "NightVK_${frameCount}F"
+            saveDng -> "DngSabre12_${frameCount}F"
             isSabreSuperRes -> if (hdrPlus) "HDRPlusSabre50_${frameCount}F" else "Sabre50MP_${frameCount}F"
             else -> if (hdrPlus) "HDRPlusSabre12_${frameCount}F" else "Sabre12MP_${frameCount}F"
         }
@@ -1138,7 +1107,7 @@ class LumaCameraController(
         val previewExpNs = baseRes?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 0L
 
         val timeoutMs = if (isNight) {
-            kotlin.math.max(6500L, frameCount * 420L + 2500L)
+            kotlin.math.max(7500L, frameCount * 480L + 2500L)
         } else {
             kotlin.math.max(6000L, frameCount * 320L + 2500L)
         }
@@ -1148,75 +1117,37 @@ class LumaCameraController(
                 onStatus("جاري معالجة اللقطة السابقة...")
                 return
             }
-            if (useNativeRingNow) {
-                val started = NativeRawPipeline.startBurst(
-                    handle = ringHandle,
-                    targetCount = frameCount,
-                    usesShasta = useShasta,
-                    cfaPattern = cfa,
-                    blackLevel = blk,
-                    whiteLevel = wht,
-                    hdrPlusEnhanced = hdrPlus,
-                    fallbackIso = previewIso.coerceAtLeast(100),
-                    fallbackExpNs = previewExpNs.coerceAtLeast(16_000_000L),
-                )
-                if (!started) {
-                    onStatus("جاري معالجة اللقطة السابقة...")
-                    return
-                }
+            val started = NativeRawPipeline.startBurst(
+                handle = ringHandle,
+                targetCount = frameCount,
+                usesShasta = useShasta,
+                isNightMode = isNight,
+                cfaPattern = cfa,
+                blackLevel = blk,
+                whiteLevel = wht,
+                hdrPlusEnhanced = hdrPlus || isNight,
+                fallbackIso = previewIso.coerceAtLeast(100),
+                fallbackExpNs = previewExpNs.coerceAtLeast(16_000_000L),
+            )
+            if (!started) {
+                onStatus("جاري معالجة اللقطة السابقة...")
+                return
             }
             rawBurstActive = true
-            rawBurstUsesNativeRing = useNativeRingNow
-            nativeBurstRingHandle = if (useNativeRingNow) ringHandle else 0L
+            nativeBurstRingHandle = ringHandle
+            rawBurstSize = rawSize
             rawBurstIsNight = isNight
-            rawBurstUsesShasta = useShasta
-            rawBurstUsesShadowBoost = useShadowBoost
             rawBurstTargetCount = frameCount
             rawBurstUpscale = upscale
             rawBurstZoomRatio = currentControls.zoomRatio.coerceAtLeast(1.0f)
             rawBurstSaveDng = saveDng
-            rawBurstDngSaved = false
             rawBurstTag = tag
-            pendingRawResults.clear()
-            if (useNativeRingNow) {
-                rawBurstSession = null
-                sabreBurstSession = null
-                nativeBurstBlk = blk
-                nativeBurstBlk4 = blk4
-                nativeBurstWht = wht
-                nativeBurstAwb = awb
-                nativeBurstCcm = ccm
-                nativeBurstLsc = lsc
-                nativeBurstCfa = cfa
-                nativeBurstHdrPlus = hdrPlus
-            } else if (useGpuSabre) {
-                rawBurstSession = null
-                sabreBurstSession = RawBurstMerger.SabreBurstSession(
-                    width = rawSize.width,
-                    height = rawSize.height,
-                    blackLevel = blk,
-                    blackLevel4 = blk4,
-                    whiteLevel = wht,
-                    awbGains = awb,
-                    ccmColumnMajor = ccm,
-                    cfaPattern = cfa,
-                    lensShading = lsc,
-                    hdrPlusEnhanced = hdrPlus,
-                )
-            } else {
-                sabreBurstSession = null
-                rawBurstSession = RawBurstMerger.StreamingSession(
-                    width = rawSize.width,
-                    height = rawSize.height,
-                    blackLevel = blk,
-                    whiteLevel = wht,
-                    awbGains = awb,
-                    ccmColumnMajor = ccm,
-                    cfaPattern = cfa,
-                    lensShading = lsc,
-                    hdrPlusEnhanced = hdrPlus,
-                )
-            }
+            nativeBurstBlk4 = blk4
+            nativeBurstAwb = awb
+            nativeBurstCcm = ccm
+            nativeBurstLsc = lsc
+            pendingDngResults.clear()
+
             rawBurstTimeoutRunnable?.let { camHandler?.removeCallbacks(it) }
             val timeout = Runnable { finalizeRawBurstIfReady(force = true) }
             rawBurstTimeoutRunnable = timeout
@@ -1225,9 +1156,9 @@ class LumaCameraController(
         onBusyChanged(true)
 
         try {
-            // GCam HDR+ OIS Low-ISO Exposure Control (v13.5):
-            // Uses hardware OIS 1/16s indoor + HDR+ -0.85 EV underexposure (matching XydriCamX pref_expcomp=-6)
-            // -> slashes indoor ISO 3.4x (e.g. ISO 808 -> ~240!) while Lucky-Imaging drops any hand-shaken frame!
+            // GCam HDR+ OIS Low-ISO Exposure Control:
+            // Uses hardware OIS 1/24s indoor + HDR+ -0.85 EV underexposure (matching XydriCamX pref_expcomp=-6)
+            // or 1/10s OIS handheld night exposure for deep shadow SNR!
             val useOisLowIso = currentControls.autoExposure &&
                 previewIso > 135 && previewExpNs > 0L &&
                 (lens.supportsOis && currentControls.oisEnabled)
@@ -1237,20 +1168,19 @@ class LumaCameraController(
             val oisTargetShutterNs: Long
             val oisTargetIso: Int
             val shastaDarkShutterNs: Long
-            val shadowBoostShutterNs: Long
             val shastaScale = if (hdrPlus) 0.28 else 0.35
             if (useOisLowIso) {
                 val evProduct = previewIso.toDouble() * previewExpNs.toDouble()
                 val isDimRoom = previewIso >= 350
                 val targetEv = evProduct * when {
                     isNight -> 0.90
-                    isDimRoom -> 0.56 // GCam HDR+ -0.85 EV -> 3.4x cleaner low-ISO RAW + zero clipped chrome!
-                    else -> 0.65      // Clean daylight exposure -> native base ISO + full highlight headroom!
+                    isDimRoom -> 0.56
+                    else -> 0.65
                 }
                 val maxHandheldShutter = when {
-                    isNight -> 100_000_000L  // 1/10s dedicated night mode
-                    isDimRoom -> 41_666_666L // 1/24s OIS handheld ceiling: 33% less motion blur & faster 15-25F bursts!
-                    else -> 25_000_000L      // 1/40s normal light -> tack-sharp!
+                    isNight -> 100_000_000L  // 1/10s dedicated OIS Night Mode RAW
+                    isDimRoom -> 41_666_666L // 1/24s OIS indoor ceiling
+                    else -> 25_000_000L      // 1/40s daylight tack-sharp
                 }
                 val minIso = lens.isoRange.lower.coerceAtLeast(50)
                 val maxIso = lens.isoRange.upper
@@ -1260,23 +1190,17 @@ class LumaCameraController(
                 oisTargetShutterNs = idealShutterForMinIso.coerceIn(minAllowedShutter, maxAllowedShutter)
                 oisTargetIso = (targetEv / oisTargetShutterNs.toDouble()).toInt().coerceIn(minIso, maxIso)
                 shastaDarkShutterNs = (oisTargetShutterNs * shastaScale).toLong().coerceAtLeast(sensorMinExp)
-                shadowBoostShutterNs = oisTargetShutterNs
             } else {
                 oisTargetShutterNs = previewExpNs.coerceAtLeast(16_000_000L)
                 oisTargetIso = previewIso.coerceAtLeast(100)
                 shastaDarkShutterNs = (oisTargetShutterNs * shastaScale).toLong().coerceAtLeast(sensorMinExp)
-                shadowBoostShutterNs = oisTargetShutterNs
             }
 
             val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
             val evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0.5f
             val darkOffsetSteps = ((if (hdrPlus) -1.85f else -1.5f) / evStep.coerceAtLeast(0.1f)).toInt()
-            val shadowOffsetSteps = (0.55f / evStep.coerceAtLeast(0.1f)).toInt().coerceAtLeast(1)
             val darkEv = if (evRange != null) {
                 (currentControls.evCompensation + darkOffsetSteps).coerceIn(evRange.lower, evRange.upper)
-            } else currentControls.evCompensation
-            val shadowEv = if (evRange != null) {
-                (currentControls.evCompensation + shadowOffsetSteps).coerceIn(evRange.lower, evRange.upper)
             } else currentControls.evCompensation
 
             val burst = List(frameCount) { idx ->
@@ -1285,21 +1209,13 @@ class LumaCameraController(
                     set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
                     set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
                     val isDarkShasta = useShasta && idx == frameCount - 1
-                    val isShadowBoostFrame = useShadowBoost && idx == frameCount - 2
                     if (isDarkShasta) setTag("SHASTA_DARK")
                     if (useOisLowIso) {
                         set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                         set(CaptureRequest.SENSOR_SENSITIVITY, oisTargetIso)
-                        val exp = when {
-                            isDarkShasta -> shastaDarkShutterNs
-                            isShadowBoostFrame -> shadowBoostShutterNs
-                            else -> oisTargetShutterNs
-                        }
-                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
+                        set(CaptureRequest.SENSOR_EXPOSURE_TIME, if (isDarkShasta) shastaDarkShutterNs else oisTargetShutterNs)
                     } else if (isDarkShasta) {
                         set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, darkEv)
-                    } else if (isShadowBoostFrame) {
-                        set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, shadowEv)
                     }
                     addTarget(rawSurface)
                 }.build()
@@ -1308,19 +1224,12 @@ class LumaCameraController(
             val isoInfo = if (useOisLowIso) " · ISO $oisTargetIso @ ${FormatUtils.formatShutter(oisTargetShutterNs)}" else ""
             val hdrBadge = if (hdrPlus) " HDR+" else ""
             val gradeNow = glEngine.currentGradeParams()
-            val willUseVk = stillPipeline.shouldUseVulkanZeroCopy(
-                usesNativeRing = useNativeRingNow,
-                hasActiveCustomLut = gradeNow.activeLutName != null && !gradeNow.displayLutOnly,
-            )
-            val ringTag = when {
-                willUseVk -> "VK1.3 "
-                useNativeRingNow -> "NDK "
-                else -> ""
-            }
+            val lutTag = if (gradeNow.activeLutName != null && !gradeNow.displayLutOnly && gradeNow.lutIntensity > 0.005f) " +LUT" else ""
             val msg = when {
-                isNight -> "دمج $frameCount إطار RAW ليلي$isoInfo..."
-                isSabreSuperRes -> "${ringTag}Sabre$hdrBadge 50MP (${frameCount}F)$isoInfo..."
-                else -> "${ringTag}Sabre$hdrBadge 12MP (${frameCount}F)$isoInfo..."
+                isNight -> "VK1.3 ليلي RAW (${frameCount}F)$lutTag$isoInfo..."
+                saveDng -> "VK1.3 DNG+JPG (${frameCount}F)$lutTag$isoInfo..."
+                isSabreSuperRes -> "VK1.3 Sabre$hdrBadge 50MP (${frameCount}F)$lutTag$isoInfo..."
+                else -> "VK1.3 Sabre$hdrBadge 12MP (${frameCount}F)$lutTag$isoInfo..."
             }
             onStatus(msg)
 
@@ -1329,18 +1238,17 @@ class LumaCameraController(
                 object : CameraCaptureSession.CaptureCallback() {
                     override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, result: TotalCaptureResult) {
                         val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
-                        if (useNativeRingNow) {
-                            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: previewIso.coerceAtLeast(100)
-                            val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: previewExpNs.coerceAtLeast(16_000_000L)
-                            val isDark = r.tag == "SHASTA_DARK"
-                            NativeRawPipeline.attachCaptureResult(ringHandle, ts, iso, expNs, isDark)
-                            if (NativeRawPipeline.getBurstReceivedCount(ringHandle) >= frameCount) {
-                                finalizeRawBurstIfReady(force = false)
-                            }
-                        } else {
+                        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY) ?: previewIso.coerceAtLeast(100)
+                        val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: previewExpNs.coerceAtLeast(16_000_000L)
+                        val isDark = r.tag == "SHASTA_DARK"
+                        if (saveDng) {
                             synchronized(rawBurstLock) {
-                                if (rawBurstActive) pendingRawResults[ts] = result
+                                if (rawBurstActive) pendingDngResults[ts] = result
                             }
+                        }
+                        NativeRawPipeline.attachCaptureResult(ringHandle, ts, iso, expNs, isDark)
+                        if (NativeRawPipeline.getBurstReceivedCount(ringHandle) >= frameCount) {
+                            finalizeRawBurstIfReady(force = false)
                         }
                     }
                 },
@@ -1350,14 +1258,11 @@ class LumaCameraController(
             val cancelHandle: Long
             synchronized(rawBurstLock) {
                 rawBurstActive = false
-                cancelHandle = if (rawBurstUsesNativeRing) nativeBurstRingHandle else 0L
-                rawBurstUsesNativeRing = false
+                cancelHandle = nativeBurstRingHandle
                 nativeBurstRingHandle = 0L
                 rawBurstTimeoutRunnable?.let { camHandler?.removeCallbacks(it) }
                 rawBurstTimeoutRunnable = null
-                rawBurstSession = null
-                sabreBurstSession = null
-                pendingRawResults.clear()
+                pendingDngResults.clear()
             }
             if (cancelHandle != 0L) NativeRawPipeline.cancelBurst(cancelHandle)
             onBusyChanged(false)
@@ -1365,109 +1270,50 @@ class LumaCameraController(
         }
     }
 
-    private fun handleIncomingRawPhotoImage(img: android.media.Image) {
-        val chars = characteristics ?: return
-        val ts = img.timestamp
-
-        val streamSession: RawBurstMerger.StreamingSession?
-        val sabreSession: RawBurstMerger.SabreBurstSession?
-        val shouldWriteDng: Boolean
-        val isLastShastaFrame: Boolean
-        val isShadowBoostFrame: Boolean
-        synchronized(rawBurstLock) {
-            if (!rawBurstActive) return
-            streamSession = rawBurstSession
-            sabreSession = sabreBurstSession
-            if (streamSession == null && sabreSession == null) return
-            shouldWriteDng = rawBurstSaveDng && !rawBurstDngSaved
-            if (shouldWriteDng) rawBurstDngSaved = true
-            val curCount = sabreSession?.capturedCount ?: streamSession?.mergedCount ?: 0
-            isLastShastaFrame = rawBurstUsesShasta && curCount == rawBurstTargetCount - 1
-            isShadowBoostFrame = rawBurstUsesShadowBoost && curCount == rawBurstTargetCount - 2
-        }
-
-        val res = pendingRawResults.remove(ts) ?: latestRepeatingResult
-        if (shouldWriteDng && res != null) {
-            try { saveRawDng(img, chars, res) } catch (_: Throwable) {}
-        }
-
-        val iso = res?.get(CaptureResult.SENSOR_SENSITIVITY) ?: 100
-        val expNs = res?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: 16_000_000L
-
-        if (sabreSession != null) {
-            sabreSession.ingestFrame(
-                img,
-                iso = iso,
-                exposureNs = expNs,
-                forceShastaDark = isLastShastaFrame,
-                forceShadowBoost = isShadowBoostFrame,
-            )
-            finalizeRawBurstIfReady(force = sabreSession.memoryLimited)
-        } else {
-            streamSession?.ingestFrame(img, iso = iso, exposureNs = expNs, forceShastaDark = isLastShastaFrame)
-            finalizeRawBurstIfReady(force = false)
-        }
-    }
-
     private fun finalizeRawBurstIfReady(force: Boolean) {
-        val useNativeRing: Boolean
         val ringHandle: Long
-        val blk: Float
         val blk4: FloatArray
-        val wht: Float
         val awb: FloatArray
         val ccm: FloatArray
         val lsc: RawBurstMerger.LensShadingData
-        val cfa: Int
-        val hdrPlus: Boolean
-        val streamSession: RawBurstMerger.StreamingSession?
-        val sabreSession: RawBurstMerger.SabreBurstSession?
+        val rawSize: Size
+        val isNight: Boolean
+        val saveDng: Boolean
         val upscale: Float
         val capturedZoom: Float
         val tag: String
         val totalCount: Int
+        val dngResultsSnapshot: Map<Long, TotalCaptureResult>
         val lens = currentLens
         val chars = characteristics
 
         synchronized(rawBurstLock) {
             if (!rawBurstActive) return
-            useNativeRing = rawBurstUsesNativeRing
             ringHandle = nativeBurstRingHandle
-            val ss = rawBurstSession
-            val sb = sabreBurstSession
-            val count = if (useNativeRing) {
-                NativeRawPipeline.getBurstReceivedCount(ringHandle)
-            } else {
-                sb?.capturedCount ?: ss?.mergedCount ?: 0
-            }
-            if ((!useNativeRing && ss == null && sb == null) || (!force && count < rawBurstTargetCount)) return
+            val count = if (ringHandle != 0L) NativeRawPipeline.getBurstReceivedCount(ringHandle) else 0
+            if (ringHandle == 0L || (!force && count < rawBurstTargetCount)) return
 
             rawBurstActive = false
-            rawBurstUsesNativeRing = false
             nativeBurstRingHandle = 0L
             rawBurstTimeoutRunnable?.let { camHandler?.removeCallbacks(it) }
             rawBurstTimeoutRunnable = null
-            streamSession = ss
-            sabreSession = sb
-            rawBurstSession = null
-            sabreBurstSession = null
-            pendingRawResults.clear()
+            dngResultsSnapshot = if (rawBurstSaveDng) HashMap(pendingDngResults) else emptyMap()
+            pendingDngResults.clear()
+            rawSize = rawBurstSize
+            isNight = rawBurstIsNight
+            saveDng = rawBurstSaveDng
             upscale = rawBurstUpscale
             capturedZoom = rawBurstZoomRatio
             tag = rawBurstTag
-            blk = nativeBurstBlk
             blk4 = nativeBurstBlk4
-            wht = nativeBurstWht
             awb = nativeBurstAwb
             ccm = nativeBurstCcm
             lsc = nativeBurstLsc
-            cfa = nativeBurstCfa
-            hdrPlus = nativeBurstHdrPlus
             totalCount = count
         }
 
         if (totalCount <= 0 || chars == null || lens == null) {
-            if (useNativeRing && ringHandle != 0L) NativeRawPipeline.cancelBurst(ringHandle)
+            if (ringHandle != 0L) NativeRawPipeline.cancelBurst(ringHandle)
             onBusyChanged(false)
             onStatus("تعذر استلام إطارات RAW من الحساس")
             return
@@ -1479,262 +1325,157 @@ class LumaCameraController(
         val isFront = lens.isFront
         val photoRawGain = extractPostRawGain(latestRepeatingResult)
 
-        fun saveDevelopedBitmap(
-            bmp: Bitmap?,
-            iso: Int,
-            expNs: Long,
-            frameCount: Int,
-            hadShasta: Boolean,
-            modeLabel: String,
-            usedNative: Boolean,
-        ) {
-            if (bmp == null) {
-                onBusyChanged(false)
-                val detail = stillPipeline.lastError?.let { " ($it)" } ?: ""
-                onStatus("تعذر تطوير صورة RAW على المعالج الرسومي$detail")
-                return
-            }
-            computeExecutor.execute {
-                try {
-                    val ts = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-                    val mp = (bmp.width.toDouble() * bmp.height.toDouble()) / 1_000_000.0
-                    val uri = insertImageMediaStore("LP_${tag}_$ts.jpg")
-                    if (uri != null) {
-                        context.contentResolver.openOutputStream(uri)?.use { os ->
-                            bmp.compress(Bitmap.CompressFormat.JPEG, 98, os)
-                        }
-                        writeRealExif(uri, iso, expNs, aperture, focal, usedNative)
-                        val thumb = Bitmap.createScaledBitmap(bmp, 160, 160, true)
-                        onMediaSaved(uri, thumb)
-                        val shastaNote = if (hadShasta) " + HDR+" else ""
-                        onStatus("تم الحفظ: ${bmp.width}×${bmp.height} (${"%.1f".format(mp)} MP · $modeLabel ${frameCount}F$shastaNote) ✓")
-                    }
-                } catch (e: Exception) {
-                    onStatus("خطأ في حفظ الصورة: ${e.message}")
-                } finally {
-                    bmp.recycle()
-                    onBusyChanged(false)
-                }
-            }
-        }
-
         computeExecutor.execute {
+            var createdUri: Uri? = null
             try {
-                if (useNativeRing && ringHandle != 0L) {
-                    val grade = glEngine.currentGradeParams()
-                    val needsCustomLut = grade.activeLutName != null && !grade.displayLutOnly
-                    if (stillPipeline.shouldUseVulkanZeroCopy(usesNativeRing = true, hasActiveCustomLut = needsCustomLut)) {
-                        var createdUri: Uri? = null
-                        try {
-                            val ts = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-                            val values = ContentValues().apply {
-                                put(MediaStore.Images.Media.DISPLAY_NAME, "LP_${tag}_$ts.jpg")
-                                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/LumaPro")
-                                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                                }
-                            }
-                            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                            createdUri = uri
-                            if (uri == null) {
-                                NativeRawPipeline.cancelBurst(ringHandle)
-                                onStatus("تعذر إنشاء ملف الصورة في المعرض")
-                                return@execute
-                            }
-                            val pfd = context.contentResolver.openFileDescriptor(uri, "w")
-                            if (pfd == null) {
-                                NativeRawPipeline.cancelBurst(ringHandle)
-                                try { context.contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
-                                onStatus("تعذر فتح ملف الصورة للكتابة")
-                                return@execute
-                            }
-                            val gradeFloats = floatArrayOf(
-                                grade.presetIntensity,
-                                grade.denoise,
-                                grade.sharpness,
-                                grade.tone,
-                                grade.warmth,
-                                grade.contrast,
-                                grade.saturation,
-                                grade.vibrance,
-                                grade.shadows,
-                                grade.highlights,
-                                grade.grain,
-                                grade.vignette,
-                                ((System.nanoTime() % 1_000_000L) / 1000.0f),
-                            )
-                            val r = pfd.use {
-                                stillPipeline.vulkan.developNativeRingToJpegFd(
-                                    ringHandle = ringHandle,
-                                    blackLevel4 = blk4,
-                                    awbGains = awb,
-                                    ccmColMajor = ccm,
-                                    lsc = lsc,
-                                    photoRawGain = photoRawGain,
-                                    sensorRotation = rot,
-                                    mirrorX = isFront,
-                                    zoomRatio = capturedZoom,
-                                    upscaleFactor = upscale,
-                                    presetId = grade.preset.shaderId,
-                                    skinGuard = grade.skinToneGuard,
-                                    gradeFloats = gradeFloats,
-                                    outFd = it.fd,
-                                )
-                            }
-                            if (r != null && r.ok) {
-                                writeRealExif(
-                                    uri = uri,
-                                    iso = r.refIso,
-                                    exposureNs = r.refExposureNs,
-                                    aperture = aperture,
-                                    focalMm = focal,
-                                    usedNativeRing = true,
-                                    usedVulkanCompute = true,
-                                )
-                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                                    try {
-                                        val doneVals = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
-                                        context.contentResolver.update(uri, doneVals, null, null)
-                                    } catch (_: Throwable) {}
-                                }
-                                val thumb = r.thumbRgba160?.takeIf { it.size == 160 * 160 * 4 }?.let { bytes ->
-                                    try {
-                                        Bitmap.createBitmap(160, 160, Bitmap.Config.ARGB_8888).apply {
-                                            copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
-                                        }
-                                    } catch (_: Throwable) {
-                                        null
-                                    }
-                                }
-                                val mp = (r.outWidth.toDouble() * r.outHeight.toDouble()) / 1_000_000.0
-                                val shastaNote = if (r.hadHighlightBracket) " + HDR+" else ""
-                                val ahbNote = if (r.zeroCopyAhbFrames > 0) {
-                                    "VK-AHB ${r.zeroCopyAhbFrames}/${r.keptFrames}F"
-                                } else {
-                                    "VK-Stage ${r.keptFrames}F"
-                                }
-                                onMediaSaved(uri, thumb)
-                                onStatus(
-                                    "${"%.1f".format(mp)}MP · $ahbNote · " +
-                                        "${"%.0f".format(r.alignDurationMs)}+${"%.0f".format(r.vkDurationMs)}+${"%.0f".format(r.jpegDurationMs)}ms$shastaNote ✓"
-                                )
-                            } else {
-                                try { context.contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
-                                val errDetail = r?.errorMsg?.takeIf { it.isNotBlank() } ?: stillPipeline.vulkan.lastError ?: "unknown"
-                                onStatus("تعذر التطوير عبر Vulkan 1.3 ($errDetail)")
-                            }
-                        } catch (e: Throwable) {
-                            createdUri?.let { u -> try { context.contentResolver.delete(u, null, null) } catch (_: Throwable) {} }
-                            onStatus("خطأ في معالجة Vulkan 1.3: ${e.message}")
-                        } finally {
-                            onBusyChanged(false)
-                        }
-                        return@execute
-                    }
+                if (!stillPipeline.isAvailable) {
+                    NativeRawPipeline.cancelBurst(ringHandle)
+                    onStatus("محرك Vulkan 1.3 Compute غير جاهز")
+                    return@execute
+                }
 
-                    val aligned = NativeRawPipeline.finalizeSabreBurst(ringHandle, lsc)
-                    if (aligned == null || aligned.frames.isEmpty()) {
-                        onBusyChanged(false)
-                        onStatus("تعذر محاذاة إطارات NDK RAW16")
-                        return@execute
-                    }
-                    val framesList = ArrayList<RawBurstMerger.SabreFrameData>(aligned.frames.size)
-                    for (nf in aligned.frames) {
-                        framesList.add(
-                            RawBurstMerger.SabreFrameData(
-                                rawBytes = nf.rawBytes,
-                                flowGrid = nf.flowGrid,
-                                gainMatch = nf.gainMatch,
-                                isReference = nf.isReference,
-                                isShastaDark = nf.isShastaDark,
-                                rowStridePixels = nf.rowStridePixels,
-                            )
-                        )
-                    }
-                    val burst = RawBurstMerger.SabreBurstResult(
-                        width = aligned.width,
-                        height = aligned.height,
-                        frames = framesList,
-                        hadHighlightBracket = aligned.hadHighlightBracket,
-                        blackLevel = blk,
-                        blackLevel4 = blk4,
-                        whiteLevel = wht,
-                        autoExposureGain = aligned.autoExposureGain,
-                        maxHighlightGain = aligned.maxHighlightGain,
-                        blackFloor = aligned.blackFloor,
-                        hdrPlusEnhanced = hdrPlus,
-                        awbGains = awb,
-                        ccmColumnMajor = ccm,
-                        lensShading = lsc,
-                        cfaPattern = cfa,
-                        iso = aligned.refIso,
-                        refExposureNs = aligned.refExposureNs,
-                        alignDurationMs = aligned.alignDurationMs,
-                        nativeMappingMode = aligned.mappingMode,
-                        onReleaseNative = { NativeRawPipeline.releaseBurst(ringHandle, aligned.burstId) },
-                    )
-                    val fCount = aligned.keptCount
-                    val alignMs = aligned.alignDurationMs
-                    val effectiveGain = kotlin.math.min(
-                        kotlin.math.max(photoRawGain, burst.autoExposureGain),
-                        burst.maxHighlightGain
-                    ).coerceIn(0.60f, 4.6f)
-                    stillPipeline.developSabreBurst(
-                        burst = burst,
-                        rawGain = effectiveGain,
-                        sensorRotation = rot,
-                        mirrorX = isFront,
-                        zoomRatio = capturedZoom,
-                        upscaleFactor = upscale,
-                    ) { bmp ->
-                        saveDevelopedBitmap(
-                            bmp = bmp,
-                            iso = burst.iso,
-                            expNs = burst.refExposureNs,
-                            frameCount = fCount,
-                            hadShasta = burst.hadHighlightBracket,
-                            modeLabel = "NDK-NEON ${"%.0f".format(alignMs)}ms",
-                            usedNative = true,
-                        )
-                    }
-                } else if (sabreSession != null) {
-                    val burst = sabreSession.finalizeForGpuSabre()
-                    val fCount = burst.frames.size
-                    val effectiveGain = kotlin.math.min(
-                        kotlin.math.max(photoRawGain, burst.autoExposureGain),
-                        burst.maxHighlightGain
-                    ).coerceIn(0.60f, 4.6f)
-                    stillPipeline.developSabreBurst(
-                        burst = burst,
-                        rawGain = effectiveGain,
-                        sensorRotation = rot,
-                        mirrorX = isFront,
-                        zoomRatio = capturedZoom,
-                        upscaleFactor = upscale,
-                    ) { bmp ->
-                        saveDevelopedBitmap(bmp, burst.iso, burst.refExposureNs, fCount, burst.hadHighlightBracket, "TrueSabre", false)
-                    }
-                } else if (streamSession != null) {
-                    val merged = streamSession.finalizeResult()
-                    val effectiveGain = kotlin.math.min(
-                        kotlin.math.max(photoRawGain, merged.autoExposureGain),
-                        merged.maxHighlightGain
-                    ).coerceIn(0.60f, 4.6f)
-                    stillPipeline.developMergedRaw(
-                        merged = merged,
-                        rawGain = effectiveGain,
-                        sensorRotation = rot,
-                        mirrorX = isFront,
-                        zoomRatio = capturedZoom,
-                        upscaleFactor = upscale,
-                    ) { bmp ->
-                        saveDevelopedBitmap(bmp, merged.iso, merged.refExposureNs, merged.frameCount, merged.hadHighlightBracket, "دمج", false)
+                val grade = glEngine.currentGradeParams()
+                val applyCustomLut = grade.activeLutName != null && !grade.displayLutOnly && grade.lutIntensity > 0.005f
+                val dngDirectBuf = if (saveDng) {
+                    ByteBuffer.allocateDirect(rawSize.width * rawSize.height * 2).order(ByteOrder.LITTLE_ENDIAN)
+                } else null
+
+                val ts = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+                val values = ContentValues().apply {
+                    put(MediaStore.Images.Media.DISPLAY_NAME, "LP_${tag}_$ts.jpg")
+                    put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/LumaPro")
+                        put(MediaStore.Images.Media.IS_PENDING, 1)
                     }
                 }
-            } catch (e: Exception) {
+                val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                createdUri = uri
+                if (uri == null) {
+                    NativeRawPipeline.cancelBurst(ringHandle)
+                    onStatus("تعذر إنشاء ملف الصورة في المعرض")
+                    return@execute
+                }
+                val pfd = context.contentResolver.openFileDescriptor(uri, "w")
+                if (pfd == null) {
+                    NativeRawPipeline.cancelBurst(ringHandle)
+                    try { context.contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+                    onStatus("تعذر فتح ملف الصورة للكتابة")
+                    return@execute
+                }
+
+                val gradeFloats = floatArrayOf(
+                    grade.presetIntensity,
+                    grade.denoise,
+                    grade.sharpness,
+                    grade.tone,
+                    grade.warmth,
+                    grade.contrast,
+                    grade.saturation,
+                    grade.vibrance,
+                    grade.shadows,
+                    grade.highlights,
+                    grade.grain,
+                    grade.vignette,
+                    ((System.nanoTime() % 1_000_000L) / 1000.0f),
+                )
+
+                val r = pfd.use {
+                    stillPipeline.developNativeRingToJpegFd(
+                        ringHandle = ringHandle,
+                        blackLevel4 = blk4,
+                        awbGains = awb,
+                        ccmColMajor = ccm,
+                        lsc = lsc,
+                        photoRawGain = photoRawGain,
+                        sensorRotation = rot,
+                        mirrorX = isFront,
+                        zoomRatio = capturedZoom,
+                        upscaleFactor = upscale,
+                        presetId = grade.preset.shaderId,
+                        skinGuard = grade.skinToneGuard,
+                        applyCustomLut = applyCustomLut,
+                        lutIntensity = grade.lutIntensity,
+                        gradeFloats = gradeFloats,
+                        outDngDirectBuf = dngDirectBuf,
+                        outFd = it.fd,
+                    )
+                }
+
+                if (r != null && r.ok) {
+                    val thumb = r.thumbRgba160?.takeIf { it.size == 160 * 160 * 4 }?.let { bytes ->
+                        try {
+                            Bitmap.createBitmap(160, 160, Bitmap.Config.ARGB_8888).apply {
+                                copyPixelsFromBuffer(ByteBuffer.wrap(bytes))
+                            }
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    }
+
+                    var dngSavedOk = false
+                    if (saveDng && dngDirectBuf != null && r.dngRaw16Written) {
+                        val refRes = dngResultsSnapshot[r.refTimestampNs]
+                            ?: dngResultsSnapshot.values.firstOrNull()
+                            ?: latestRepeatingResult
+                        if (refRes != null) {
+                            dngSavedOk = saveRawDngFromBuffer(
+                                rawSize = rawSize,
+                                rawDirectBuf = dngDirectBuf,
+                                chars = chars,
+                                result = refRes,
+                                sensorRotation = rot,
+                                mirrorX = isFront,
+                                thumb = thumb,
+                                ts = ts,
+                            )
+                        }
+                    }
+
+                    writeRealExif(
+                        uri = uri,
+                        iso = r.refIso,
+                        exposureNs = r.refExposureNs,
+                        aperture = aperture,
+                        focalMm = focal,
+                        isNightMode = isNight,
+                        usedCustomLut = r.usedCustomLut,
+                        savedDng = dngSavedOk,
+                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        try {
+                            val doneVals = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                            context.contentResolver.update(uri, doneVals, null, null)
+                        } catch (_: Throwable) {}
+                    }
+
+                    val mp = (r.outWidth.toDouble() * r.outHeight.toDouble()) / 1_000_000.0
+                    val modeNote = buildString {
+                        if (isNight) append(" · Night")
+                        if (r.hadHighlightBracket) append(" + HDR+")
+                        if (r.usedCustomLut) append(" + 3DLUT")
+                        if (dngSavedOk) append(" + DNG")
+                    }
+                    val ahbNote = if (r.zeroCopyAhbFrames > 0) {
+                        "VK-AHB ${r.zeroCopyAhbFrames}/${r.keptFrames}F"
+                    } else {
+                        "VK-Stage ${r.keptFrames}F"
+                    }
+                    onMediaSaved(uri, thumb)
+                    onStatus(
+                        "${"%.1f".format(mp)}MP · $ahbNote · " +
+                            "${"%.0f".format(r.alignDurationMs)}+${"%.0f".format(r.vkDurationMs)}+${"%.0f".format(r.jpegDurationMs)}ms$modeNote ✓"
+                    )
+                } else {
+                    try { context.contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+                    val errDetail = r?.errorMsg?.takeIf { it.isNotBlank() } ?: stillPipeline.lastError ?: "unknown"
+                    onStatus("تعذر التطوير عبر Vulkan 1.3 ($errDetail)")
+                }
+            } catch (e: Throwable) {
+                createdUri?.let { u -> try { context.contentResolver.delete(u, null, null) } catch (_: Throwable) {} }
+                onStatus("خطأ في معالجة Vulkan 1.3: ${e.message}")
+            } finally {
                 onBusyChanged(false)
-                onStatus("خطأ في معالجة TrueSabre: ${e.message}")
             }
         }
     }
@@ -1745,15 +1486,22 @@ class LumaCameraController(
         exposureNs: Long,
         aperture: Float,
         focalMm: Float,
-        usedNativeRing: Boolean = false,
-        usedVulkanCompute: Boolean = false,
+        isNightMode: Boolean = false,
+        usedCustomLut: Boolean = false,
+        savedDng: Boolean = false,
     ) {
         try {
             context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
                 val exif = ExifInterface(pfd.fileDescriptor)
-                val ringTag = if (usedNativeRing) "NDK-RAW16-NEON" else "Java-RAW"
-                val devTag = if (usedVulkanCompute) "Vulkan1.3-AHB-StreamJPEG" else "LegacyGLES3"
-                exif.setAttribute(ExifInterface.TAG_SOFTWARE, "LumaPro v13.9.0 ($ringTag -> $devTag)")
+                val extras = buildString {
+                    if (isNightMode) append("+Night")
+                    if (usedCustomLut) append("+3DLUT")
+                    if (savedDng) append("+DNG")
+                }
+                exif.setAttribute(
+                    ExifInterface.TAG_SOFTWARE,
+                    "LumaPro v14.0.1 (NDK-RAW16-NEON -> Vulkan1.3-AHB-StreamJPEG$extras)"
+                )
                 exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
                 @Suppress("DEPRECATION")
                 exif.setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, iso.toString())
@@ -1877,18 +1625,56 @@ class LumaCameraController(
         return context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
     }
 
-    private fun saveRawDng(rawImage: android.media.Image, chars: CameraCharacteristics, result: TotalCaptureResult) {
-        val ts = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+    private fun exifOrientationForDng(sensorRotation: Int, mirrorX: Boolean): Int {
+        return when ((sensorRotation % 360 + 360) % 360) {
+            90 -> if (mirrorX) ExifInterface.ORIENTATION_TRANSPOSE else ExifInterface.ORIENTATION_ROTATE_90
+            180 -> if (mirrorX) ExifInterface.ORIENTATION_FLIP_VERTICAL else ExifInterface.ORIENTATION_ROTATE_180
+            270 -> if (mirrorX) ExifInterface.ORIENTATION_TRANSVERSE else ExifInterface.ORIENTATION_ROTATE_270
+            else -> if (mirrorX) ExifInterface.ORIENTATION_FLIP_HORIZONTAL else ExifInterface.ORIENTATION_NORMAL
+        }
+    }
+
+    private fun saveRawDngFromBuffer(
+        rawSize: Size,
+        rawDirectBuf: ByteBuffer,
+        chars: CameraCharacteristics,
+        result: TotalCaptureResult,
+        sensorRotation: Int,
+        mirrorX: Boolean,
+        thumb: Bitmap?,
+        ts: String,
+    ): Boolean {
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, "LP_RAW_$ts.dng")
             put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/LumaPro")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
             }
         }
-        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return
-        context.contentResolver.openOutputStream(uri)?.use { out ->
-            DngCreator(chars, result).use { creator -> creator.writeImage(out, rawImage) }
+        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return false
+        return try {
+            rawDirectBuf.position(0)
+            rawDirectBuf.order(ByteOrder.LITTLE_ENDIAN)
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                DngCreator(chars, result).use { creator ->
+                    creator.setOrientation(exifOrientationForDng(sensorRotation, mirrorX))
+                    if (thumb != null && !thumb.isRecycled) {
+                        try { creator.setThumbnail(thumb) } catch (_: Throwable) {}
+                    }
+                    creator.writeByteBuffer(out, rawSize, rawDirectBuf, 0L)
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                    context.contentResolver.update(uri, done, null, null)
+                } catch (_: Throwable) {}
+            }
+            true
+        } catch (_: Throwable) {
+            try { context.contentResolver.delete(uri, null, null) } catch (_: Throwable) {}
+            false
         }
     }
 

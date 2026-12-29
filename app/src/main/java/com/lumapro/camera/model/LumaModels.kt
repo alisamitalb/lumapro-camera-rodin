@@ -129,9 +129,10 @@ enum class ZebraLevel(val threshold: Float, val label: String) {
 }
 
 enum class FilterCategory(val labelAr: String) {
-    IPHONE("طبيعي / آيفون"),
-    CINEMA("سينمائي"),
-    LOG("تصوير LOG"),
+    PRO_LOOKS("كاميرات"),
+    IPHONE("آيفون"),
+    CINEMA("سينما"),
+    LOG("LOG"),
 }
 
 enum class ColorPreset(
@@ -148,6 +149,11 @@ enum class ColorPreset(
     IPHONE_WARM_GOLD(3, "آيفون ذهبي", "Gold", FilterCategory.IPHONE, 0xFFD99B43, 0xFFF3C98B),
     IPHONE_COOL_CRISP(4, "آيفون بارد", "Cool", FilterCategory.IPHONE, 0xFF3B6978, 0xFF84A9AC),
     IPHONE_DRAMATIC_BW(5, "أبيض وأسود", "Mono", FilterCategory.IPHONE, 0xFF111111, 0xFFE5E5EA),
+
+    LEICA_LOOK(15, "لايكا", "Leica", FilterCategory.PRO_LOOKS, 0xFF232629, 0xFFC49E72),
+    ZEL_CINEMA(16, "ZEL سينما", "ZEL", FilterCategory.PRO_LOOKS, 0xFF143844, 0xFFD9A66C),
+    IPHONE_PRO(17, "آيفون Pro", "iPhone", FilterCategory.PRO_LOOKS, 0xFF3E6C9E, 0xFFEAC28A),
+    SONY_SCINETONE(18, "سوني Cine", "Sony", FilterCategory.PRO_LOOKS, 0xFF3B3F46, 0xFFD4A49A),
 
     TEAL_ORANGE(6, "تيل وأورانج", "Teal&Org", FilterCategory.CINEMA, 0xFF0F6B7A, 0xFFE07A38),
     KODAK_PORTRA(7, "كوداك بورترا", "Portra", FilterCategory.CINEMA, 0xFFC9976B, 0xFFF2D4B0),
@@ -170,6 +176,7 @@ data class CustomLutInfo(
 data class ColorGradeParams(
     val preset: ColorPreset = ColorPreset.NATURAL,
     val presetIntensity: Float = 0.85f,
+    val videoNaturalProfile: Boolean = true, // Default true-to-life neutral video profile (counters MTK ISP over-saturation)
     val skinToneGuard: Boolean = false,
     val denoise: Float = 0.15f,          // Light edge-preserving bilateral denoise (preserves full micro-texture!)
     val sharpness: Float = 0.0f,         // Coring smart sharpness (0 by default so noise is NEVER amplified!)

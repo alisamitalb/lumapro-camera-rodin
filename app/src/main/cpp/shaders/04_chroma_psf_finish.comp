@@ -12,7 +12,7 @@ layout(std430, set = 0, binding = 1) writeonly buffer OutPixels {
 layout(push_constant) uniform FinishPush {
     ivec4 stripDims; // x=outW, y=renderH, z=padTop, w=yOutH
     vec4  paramsA;   // x=scaleFactor, y=chromaStrength, z=lumaDenoise, w=sabreSharp
-    vec4  paramsB;   // x=noiseFloor, y=hdrPlusStrength, z=0, w=0
+    vec4  paramsB;   // x=noiseFloor, y=hdrPlusStrength, z=isNightMode (0.0 or 1.0), w=0
 } pc;
 
 vec3 rgb2ycbcr(vec3 rgb) {
@@ -229,8 +229,12 @@ void main() {
         float baseY = sumBase / wBase;
         float detailY = finalY - baseY;
 
-        float shadowMask = smoothstep(0.02, 0.08, baseY) * (1.0 - smoothstep(0.24, 0.54, baseY));
-        float liftedBase = mix(baseY, pow(max(baseY, 0.0001), 0.92), shadowMask * 0.34);
+        float nightMode = clamp(pc.paramsB.z, 0.0, 1.0);
+        float shadowMask = smoothstep(mix(0.02, 0.026, nightMode), mix(0.08, 0.095, nightMode), baseY)
+                         * (1.0 - smoothstep(mix(0.24, 0.34, nightMode), mix(0.54, 0.64, nightMode), baseY));
+        float liftExp = mix(0.92, 0.83, nightMode);
+        float liftAmt = mix(0.34, 0.52, nightMode);
+        float liftedBase = mix(baseY, pow(max(baseY, 0.0001), liftExp), shadowMask * liftAmt);
         if (liftedBase > 0.78) {
             float exH = liftedBase - 0.78;
             liftedBase = 0.78 + 0.22 * (exH / (exH + 0.36));
@@ -248,18 +252,19 @@ void main() {
     // 3. XydriCamX Clean Optical f/1.5 PSF Deconvolution (lib_SabreSharp=0.50, lib_SoftSharp=0.22):
     // Strictly noise-cored so smooth beige plastic stays silky-clean while text, icons & grille look DSLR-crisp!
     if (sabreSharp > 0.01) {
+        float upFactor = smoothstep(1.05, 1.85, scaleFactor);
         float edgeKeep = 1.0 - flatMask * 0.94;
-        // Band 1: Gentle sub-pixel fine edge polish (0.60 sensor-px)
+        // Band 1: Gentle sub-pixel fine edge polish (0.60 sensor-px — kept conservative to prevent diagonal ringing)
         float gaussFine = (4.0 * preLtmY + 2.0 * (yN + yS + yW + yE) + (yNW + yNE + ySW + ySE)) * 0.0625;
         float fineDetail = preLtmY - gaussFine;
         float fineGate = smoothstep(nf * 1.15, nf * 2.80, abs(fineDetail)) * edgeKeep;
 
-        // Band 2: Primary true f/1.5 optical PSF deconvolution (1.15 sensor-px — smooth, clean, high-acutance!)
+        // Band 2: Primary true f/1.5 optical PSF deconvolution (1.15 sensor-px — smooth, clean, high-acutance super-res!)
         float gaussOpt = (4.0 * preLtmY + 2.0 * (oN + oS + oW + oE) + (oNW + oNE + oSW + oSE)) * 0.0625;
         float optDetail = preLtmY - gaussOpt;
         float optGate = smoothstep(nf * 1.10, nf * 2.60, abs(optDetail)) * (1.0 - flatMask * 0.90);
 
-        // Band 3: Medium micro-clarity (2.25 sensor-px) — crisp 3D embossed logos & clean grille bars
+        // Band 3: Medium micro-clarity (2.25 sensor-px) — crisp 3D embossed logos, foliage & clean grille bars
         vec2 sCla = nativeStep * 2.25;
         vec2 sClaD = nativeStep * 1.60;
         float c1 = rgb2ycbcr(sampleSrc(uv + vec2(0.0, -sCla.y), maxValidV)).x;
@@ -274,19 +279,19 @@ void main() {
         float claDetail = preLtmY - blurCla;
         float claGate = smoothstep(nf * 1.40, nf * 3.40, abs(claDetail)) * (1.0 - flatMask * 0.85);
 
-        float sumBoost = fineDetail * fineGate * (sabreSharp * 0.95)
-                       + optDetail  * optGate  * (sabreSharp * 1.25)
-                       + claDetail  * claGate  * (sabreSharp * 0.34);
+        float sumBoost = fineDetail * fineGate * (sabreSharp * mix(0.96, 1.06, upFactor))
+                       + optDetail  * optGate  * (sabreSharp * mix(1.28, 1.46, upFactor))
+                       + claDetail  * claGate  * (sabreSharp * mix(0.35, 0.44, upFactor));
 
-        // Smooth photographic compression (matches LMC 8.3 silky natural edge rendering — zero gritty over-sharpen!)
-        float cap = 0.17;
+        // Smooth photographic compression (silky natural edge rendering — extra micro-acutance headroom on 50MP upscale)
+        float cap = mix(0.175, 0.205, upFactor);
         float rawBoost = (sumBoost * cap) / (cap + abs(sumBoost));
 
         float hiTaper = 1.0 - smoothstep(0.80, 0.98, max(finalY, nbMaxOpt)) * 0.68;
-        float negGuard = 1.0 - smoothstep(0.50, 0.88, localContrast) * 0.28;
+        float negGuard = 1.0 - smoothstep(0.48, 0.86, localContrast) * 0.30;
         float safeBoost = max(rawBoost, 0.0) * hiTaper + min(rawBoost, 0.0) * hiTaper * negGuard;
 
-        float haloPos = 0.012 + clamp(localContrast * 0.060, 0.0, 0.022);
+        float haloPos = 0.012 + clamp(localContrast * 0.062, 0.0, 0.023);
         float haloNeg = 0.016 + clamp(localContrast * 0.072, 0.0, 0.028);
         finalY = clamp(finalY + safeBoost, max(0.0, nbMinOpt - haloNeg), min(1.0, nbMaxOpt + haloPos));
     }

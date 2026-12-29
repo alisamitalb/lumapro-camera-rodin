@@ -3,6 +3,7 @@
 #include <android/api-level.h>
 #include <android/log.h>
 #include <poll.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -267,7 +268,6 @@ NativeRawRing::~NativeRawRing() {
     {
         std::lock_guard<std::mutex> lock(mtx_);
         activeSlots_.clear();
-        inFlightBursts_.clear();
     }
     if (reader_ != nullptr) {
         AImageReader_delete(reader_);
@@ -301,6 +301,7 @@ RawRingInfo NativeRawRing::info() const {
 bool NativeRawRing::startBurst(
     int targetCount,
     bool usesShasta,
+    bool isNightMode,
     int cfaPattern,
     float blackLevel,
     float whiteLevel,
@@ -317,6 +318,7 @@ bool NativeRawRing::startBurst(
     burstActive_ = true;
     targetCount_ = std::max(1, targetCount);
     usesShasta_ = usesShasta;
+    isNightMode_ = isNightMode;
     cfaPattern_ = cfaPattern;
     blackLevel_ = blackLevel;
     whiteLevel_ = whiteLevel;
@@ -472,12 +474,7 @@ void NativeRawRing::onImageAvailable(AImageReader* reader) {
             }
 
             // Online Lucky-Imaging Eviction: keep BufferQueue >= 2 free slots at ALL times (0 OOM, 0 stalls)!
-            // Respect inFlightBursts_ too so total held AImages across reader never exceeds maxImages - 2.
-            int inFlightCount = 0;
-            for (const auto& kv : inFlightBursts_) {
-                inFlightCount += static_cast<int>(kv.second.size());
-            }
-            int allowedActive = std::max(3, info_.maxPinnedSlots - inFlightCount);
+            const int allowedActive = std::max(3, info_.maxPinnedSlots);
 
             if (static_cast<int>(activeSlots_.size()) < allowedActive) {
                 activeSlots_.push_back(std::move(slot));
@@ -520,16 +517,18 @@ void NativeRawRing::onImageAvailable(AImageReader* reader) {
     }
 }
 
-bool NativeRawRing::finalizeSabreBurst(
+bool NativeRawRing::finalizeSabreBurstInternal(
     int lscCols,
     int lscRows,
     const float* lscRgba,
-    FinalizedNativeBurst& outBurst) {
+    FinalizedNativeBurst& outBurst,
+    std::vector<RawRingSlot>& outLockedSlots) {
     std::vector<RawRingSlot> slots;
     int cfa = 3;
     float blk = 64.0f;
     float wht = 1023.0f;
     bool hdrPlus = true;
+    bool nightMode = false;
     int fallbackIso = 100;
     int64_t fallbackExpNs = 16000000;
     int totalRec = 0;
@@ -565,6 +564,7 @@ bool NativeRawRing::finalizeSabreBurst(
         blk = blackLevel_;
         wht = whiteLevel_;
         hdrPlus = hdrPlusEnhanced_;
+        nightMode = isNightMode_;
         fallbackIso = fallbackIso_;
         fallbackExpNs = fallbackExpNs_;
         totalRec = totalReceivedCount_;
@@ -584,7 +584,7 @@ bool NativeRawRing::finalizeSabreBurst(
         }
     }
 
-    // 2. Lucky-Imaging Shaky Frame Rejection (always keep >= 6 sharpest normal frames + Shasta dark)
+    // 2. Lucky-Imaging Shaky Frame Rejection (Night Mode keeps more frames for deep shadow SNR!)
     std::vector<int> normalIndices;
     normalIndices.reserve(slots.size());
     for (size_t i = 0; i < slots.size(); ++i) {
@@ -598,10 +598,11 @@ bool NativeRawRing::finalizeSabreBurst(
 
     std::vector<bool> keep(slots.size(), false);
     keep[refIdx] = true;
-    const double sharpCutoff = bestSharp * 0.86;
+    const double sharpCutoff = bestSharp * (nightMode ? 0.80 : 0.86);
+    const size_t minNormalKeep = nightMode ? 8U : 7U;
     for (size_t rank = 0; rank < normalIndices.size(); ++rank) {
         int idx = normalIndices[rank];
-        if (rank < 7 || slots[idx].sharpness >= sharpCutoff) {
+        if (rank < minNormalKeep || slots[idx].sharpness >= sharpCutoff) {
             keep[idx] = true;
         }
     }
@@ -640,7 +641,7 @@ bool NativeRawRing::finalizeSabreBurst(
     }
     slots.clear();
 
-    // 3. Lock all kept DMA-BUF slots zero-copy for ARMv9 NEON alignment + Phase 2 GPU handoff
+    // 3. Lock all kept DMA-BUF slots zero-copy for ARMv9 NEON alignment
     std::vector<RawRingSlot> lockedSlots;
     lockedSlots.reserve(keptSlots.size());
     for (auto& s : keptSlots) {
@@ -676,6 +677,7 @@ bool NativeRawRing::finalizeSabreBurst(
     outBurst.height = refSlot.height;
     outBurst.refIso = (refSlot.iso > 0) ? refSlot.iso : fallbackIso;
     outBurst.refExposureNs = (refSlot.exposureNs > 0) ? refSlot.exposureNs : fallbackExpNs;
+    outBurst.refTimestampNs = refSlot.timestampNs;
     outBurst.aeStats = aeStats;
     outBurst.totalReceived = totalRec;
     outBurst.keptCount = static_cast<int>(lockedSlots.size());
@@ -725,16 +727,17 @@ bool NativeRawRing::finalizeSabreBurst(
         fv.mappedViaAhbLock = s.lockedViaAhb;
     }
 
-    // Parallel alignment across up to 4 threads on Cortex-A725 ARMv9 cores!
+    // Parallel alignment across up to 3 background-priority threads (leaves Cortex-A725 cores free for UI + 60fps GL viewfinder!)
     const size_t alignCount = lockedSlots.size() > 1 ? (lockedSlots.size() - 1) : 0;
     if (alignCount > 0) {
-        const size_t numWorkers = std::min<size_t>(4, alignCount);
+        const size_t numWorkers = std::min<size_t>(3, alignCount);
         std::atomic<size_t> nextTask {1};
         std::vector<std::thread> workers;
         workers.reserve(numWorkers);
 
         for (size_t t = 0; t < numWorkers; ++t) {
             workers.emplace_back([&]() {
+                setpriority(PRIO_PROCESS, 0, 10);
                 while (true) {
                     size_t idx = nextTask.fetch_add(1, std::memory_order_relaxed);
                     if (idx >= lockedSlots.size()) break;
@@ -754,32 +757,16 @@ bool NativeRawRing::finalizeSabreBurst(
 
     auto t1 = std::chrono::steady_clock::now();
     outBurst.alignDurationMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
-    {
-        std::lock_guard<std::mutex> lock(mtx_);
-        inFlightBursts_.emplace(burstId, std::move(lockedSlots));
-    }
+    outLockedSlots = std::move(lockedSlots);
 
     __android_log_print(
         ANDROID_LOG_INFO, kLogTag,
-        "Finalized Native RAW16 Burst #%llu: recv=%d kept=%d evict=%d align=%.1fms mode=%s ahbFmt=0x%x stride=%d",
-        static_cast<unsigned long long>(burstId), totalRec, outBurst.keptCount, evicted,
+        "Finalized Native RAW16 Burst #%llu (%s): recv=%d kept=%d evict=%d align=%.1fms mode=%s ahbFmt=0x%x stride=%d",
+        static_cast<unsigned long long>(burstId), nightMode ? "Night" : "Sabre",
+        totalRec, outBurst.keptCount, evicted,
         outBurst.alignDurationMs, outBurst.mappingMode.c_str(),
         outBurst.frames[0].ahbFormat, outBurst.frames[0].rowStridePixels);
     return true;
-}
-
-void NativeRawRing::releaseBurst(uint64_t burstId) {
-    std::vector<RawRingSlot> toFree;
-    {
-        std::lock_guard<std::mutex> lock(mtx_);
-        auto it = inFlightBursts_.find(burstId);
-        if (it == inFlightBursts_.end()) return;
-        toFree = std::move(it->second);
-        inFlightBursts_.erase(it);
-    }
-    // Unlock AHardwareBuffer and AImage_delete outside mutex
-    toFree.clear();
 }
 
 NativeVulkanDevelopSummary NativeRawRing::finalizeAndDevelopVulkan(
@@ -795,35 +782,54 @@ NativeVulkanDevelopSummary NativeRawRing::finalizeAndDevelopVulkan(
     float zoomRatio,
     float upscaleFactor,
     const VkGradeParams& grade,
+    uint8_t* outDngRaw16Dst,
+    size_t outDngRaw16Capacity,
     int outFd) {
+    setpriority(PRIO_PROCESS, 0, 10);
     NativeVulkanDevelopSummary summary;
 
     FinalizedNativeBurst aligned;
-    if (!finalizeSabreBurst(lscCols, lscRows, lscRgba, aligned) || aligned.frames.empty()) {
+    std::vector<RawRingSlot> slots;
+    if (!finalizeSabreBurstInternal(lscCols, lscRows, lscRgba, aligned, slots) ||
+        aligned.frames.empty() || slots.size() != aligned.frames.size()) {
         summary.errorMsg = "No aligned RAW16 frames available";
         return summary;
     }
 
-    // Take ownership of the pinned AImage* slots from inFlightBursts_ for this Vulkan compute pass
-    std::vector<RawRingSlot> slots;
     int cfa = 3;
     float whiteLevel = 1023.0f;
     bool hdrPlus = true;
+    bool nightMode = false;
     {
         std::lock_guard<std::mutex> lock(mtx_);
-        auto it = inFlightBursts_.find(aligned.burstId);
-        if (it != inFlightBursts_.end()) {
-            slots = std::move(it->second);
-            inFlightBursts_.erase(it);
-        }
         cfa = cfaPattern_;
         whiteLevel = whiteLevel_;
         hdrPlus = hdrPlusEnhanced_;
+        nightMode = isNightMode_;
     }
 
-    if (slots.size() != aligned.frames.size()) {
-        summary.errorMsg = "Slot count mismatch after alignment";
-        return summary;
+    summary.refTimestampNs = aligned.refTimestampNs;
+
+    // Phase 4 Zero-Heap DNG Export: pack the sharpest Lucky-Imaging Reference RAW16 frame tightly
+    // into caller's DirectByteBuffer BEFORE unlocking the AHardwareBuffer for Mali-G720 import!
+    if (outDngRaw16Dst != nullptr && slots[0].lockedPtr != nullptr) {
+        const size_t rowBytes = static_cast<size_t>(aligned.width) * 2ULL;
+        const size_t totalBytes = rowBytes * static_cast<size_t>(aligned.height);
+        const size_t srcStrideBytes = static_cast<size_t>(std::max(aligned.width, slots[0].rowStridePixels)) * 2ULL;
+        if (outDngRaw16Capacity >= totalBytes && rowBytes > 0) {
+            const auto* srcBase = static_cast<const uint8_t*>(slots[0].lockedPtr);
+            if (srcStrideBytes == rowBytes) {
+                std::memcpy(outDngRaw16Dst, srcBase, totalBytes);
+            } else {
+                for (int y = 0; y < aligned.height; ++y) {
+                    std::memcpy(
+                        outDngRaw16Dst + static_cast<size_t>(y) * rowBytes,
+                        srcBase + static_cast<size_t>(y) * srcStrideBytes,
+                        rowBytes);
+                }
+            }
+            summary.dngRaw16Written = true;
+        }
     }
 
     // Unlock CPU AHardwareBuffer mappings BEFORE Mali-G720 imports them as VK_FORMAT_R16_UINT!
@@ -840,13 +846,15 @@ NativeVulkanDevelopSummary NativeRawRing::finalizeAndDevelopVulkan(
     vkReq.lscRows = lscRows;
     vkReq.lscRgba = lscRgba;
 
+    const float maxGain = nightMode ? 6.5f : 4.6f;
     float effectiveGain = std::clamp(
         std::min(std::max(photoRawGain, aligned.aeStats.autoExposureGain), aligned.aeStats.maxHighlightGain),
-        0.60f, 4.6f);
+        0.60f, maxGain);
     vkReq.rawGain = effectiveGain;
     vkReq.blackFloor = aligned.aeStats.blackFloor;
     vkReq.iso = aligned.refIso;
-    vkReq.hdrPlusEnhanced = hdrPlus;
+    vkReq.hdrPlusEnhanced = hdrPlus || nightMode;
+    vkReq.isNightMode = nightMode;
     vkReq.sensorRotation = sensorRotation;
     vkReq.mirrorX = mirrorX;
     vkReq.zoomRatio = zoomRatio;
@@ -881,6 +889,7 @@ NativeVulkanDevelopSummary NativeRawRing::finalizeAndDevelopVulkan(
     summary.refIso = aligned.refIso;
     summary.refExposureNs = aligned.refExposureNs;
     summary.hadHighlightBracket = aligned.hadHighlightBracket;
+    summary.usedCustomLut = vkOut.usedCustomLut;
     summary.keptFrames = aligned.keptCount;
     summary.zeroCopyAhbFrames = vkOut.zeroCopyAhbFrames;
     summary.alignDurationMs = aligned.alignDurationMs;

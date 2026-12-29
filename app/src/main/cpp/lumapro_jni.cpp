@@ -14,8 +14,6 @@
 
 namespace {
 
-constexpr const char* kJniTag = "LumaProJNI";
-
 JavaVM* gJavaVm = nullptr;
 
 struct RingHandleEntry {
@@ -27,7 +25,6 @@ struct RingHandleEntry {
 std::mutex gHandleMutex;
 jlong gNextHandleId = 1;
 std::unordered_map<jlong, std::shared_ptr<RingHandleEntry>> gRingHandles;
-std::unordered_map<uint64_t, std::shared_ptr<lumapro::NativeRawRing>> gInFlightBurstRings;
 
 std::shared_ptr<RingHandleEntry> lookupHandle(jlong handle) {
     std::lock_guard<std::mutex> lock(gHandleMutex);
@@ -174,6 +171,7 @@ Java_com_lumapro_camera_camera_NativeRawPipeline_nativeStartBurst(
     jlong handle,
     jint targetCount,
     jboolean usesShasta,
+    jboolean isNightMode,
     jint cfaPattern,
     jfloat blackLevel,
     jfloat whiteLevel,
@@ -185,6 +183,7 @@ Java_com_lumapro_camera_camera_NativeRawPipeline_nativeStartBurst(
     bool ok = entry->ring->startBurst(
         targetCount,
         usesShasta == JNI_TRUE,
+        isNightMode == JNI_TRUE,
         cfaPattern,
         blackLevel,
         whiteLevel,
@@ -228,151 +227,6 @@ Java_com_lumapro_camera_camera_NativeRawPipeline_nativeGetBurstReceivedCount(
     return entry->ring->getBurstReceivedCount();
 }
 
-JNIEXPORT jobject JNICALL
-Java_com_lumapro_camera_camera_NativeRawPipeline_nativeFinalizeSabreBurst(
-    JNIEnv* env,
-    jclass,
-    jlong handle,
-    jint lscCols,
-    jint lscRows,
-    jfloatArray lscRgbaArray) {
-    auto entry = lookupHandle(handle);
-    if (!entry || !entry->ring) return nullptr;
-
-    std::vector<float> lscCopy;
-    if (lscRgbaArray != nullptr) {
-        jsize n = env->GetArrayLength(lscRgbaArray);
-        if (n > 0) {
-            lscCopy.resize(static_cast<size_t>(n));
-            env->GetFloatArrayRegion(lscRgbaArray, 0, n, lscCopy.data());
-        }
-    }
-
-    lumapro::FinalizedNativeBurst burst;
-    bool ok = entry->ring->finalizeSabreBurst(
-        lscCols,
-        lscRows,
-        lscCopy.empty() ? nullptr : lscCopy.data(),
-        burst);
-    if (!ok || burst.frames.empty()) return nullptr;
-
-    jclass frameCls = env->FindClass("com/lumapro/camera/camera/NativeRawPipeline$NativeAlignedFrame");
-    jclass burstCls = env->FindClass("com/lumapro/camera/camera/NativeRawPipeline$NativeAlignedBurst");
-    if (!frameCls || !burstCls) {
-        __android_log_print(ANDROID_LOG_ERROR, kJniTag, "Failed to find Kotlin JNI bridge classes");
-        entry->ring->releaseBurst(burst.burstId);
-        return nullptr;
-    }
-
-    jmethodID frameCtor = env->GetMethodID(
-        frameCls, "<init>", "(Ljava/nio/ByteBuffer;I[FFZZIIZ)V");
-    jmethodID burstCtor = env->GetMethodID(
-        burstCls, "<init>",
-        "(JIIIJZFFFIIIDLjava/lang/String;[Lcom/lumapro/camera/camera/NativeRawPipeline$NativeAlignedFrame;)V");
-    if (!frameCtor || !burstCtor) {
-        __android_log_print(ANDROID_LOG_ERROR, kJniTag, "Failed to find Kotlin JNI bridge constructors");
-        entry->ring->releaseBurst(burst.burstId);
-        return nullptr;
-    }
-
-    jobjectArray frameArray = env->NewObjectArray(
-        static_cast<jsize>(burst.frames.size()), frameCls, nullptr);
-    if (!frameArray) {
-        entry->ring->releaseBurst(burst.burstId);
-        return nullptr;
-    }
-
-    for (size_t i = 0; i < burst.frames.size(); ++i) {
-        const auto& fv = burst.frames[i];
-        jobject directBuf = env->NewDirectByteBuffer(fv.dataPtr, static_cast<jlong>(fv.dataBytes));
-        jfloatArray flowArr = env->NewFloatArray(lumapro::kAlignTileCount * 2);
-        if (!directBuf || !flowArr) {
-            entry->ring->releaseBurst(burst.burstId);
-            return nullptr;
-        }
-        env->SetFloatArrayRegion(flowArr, 0, lumapro::kAlignTileCount * 2, fv.flowGrid);
-
-        jobject frameObj = env->NewObject(
-            frameCls,
-            frameCtor,
-            directBuf,
-            static_cast<jint>(fv.rowStridePixels),
-            flowArr,
-            static_cast<jfloat>(fv.gainMatch),
-            fv.isReference ? JNI_TRUE : JNI_FALSE,
-            fv.isShastaDark ? JNI_TRUE : JNI_FALSE,
-            static_cast<jint>(fv.ahbFormat),
-            static_cast<jint>(fv.ahbUsage & 0xFFFFFFFFULL),
-            fv.mappedViaAhbLock ? JNI_TRUE : JNI_FALSE);
-
-        env->SetObjectArrayElement(frameArray, static_cast<jsize>(i), frameObj);
-        env->DeleteLocalRef(frameObj);
-        env->DeleteLocalRef(flowArr);
-        env->DeleteLocalRef(directBuf);
-    }
-
-    jstring modeStr = env->NewStringUTF(burst.mappingMode.c_str());
-    jobject burstObj = env->NewObject(
-        burstCls,
-        burstCtor,
-        static_cast<jlong>(burst.burstId),
-        static_cast<jint>(burst.width),
-        static_cast<jint>(burst.height),
-        static_cast<jint>(burst.refIso),
-        static_cast<jlong>(burst.refExposureNs),
-        burst.hadHighlightBracket ? JNI_TRUE : JNI_FALSE,
-        static_cast<jfloat>(burst.aeStats.autoExposureGain),
-        static_cast<jfloat>(burst.aeStats.maxHighlightGain),
-        static_cast<jfloat>(burst.aeStats.blackFloor),
-        static_cast<jint>(burst.totalReceived),
-        static_cast<jint>(burst.keptCount),
-        static_cast<jint>(burst.evictedCount),
-        static_cast<jdouble>(burst.alignDurationMs),
-        modeStr,
-        frameArray);
-
-    env->DeleteLocalRef(modeStr);
-    env->DeleteLocalRef(frameArray);
-    env->DeleteLocalRef(frameCls);
-    env->DeleteLocalRef(burstCls);
-
-    if (!burstObj) {
-        entry->ring->releaseBurst(burst.burstId);
-        return nullptr;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(gHandleMutex);
-        gInFlightBurstRings.emplace(burst.burstId, entry->ring);
-    }
-    return burstObj;
-}
-
-JNIEXPORT void JNICALL
-Java_com_lumapro_camera_camera_NativeRawPipeline_nativeReleaseBurst(
-    JNIEnv*,
-    jclass,
-    jlong handle,
-    jlong burstId) {
-    std::shared_ptr<lumapro::NativeRawRing> ring;
-    {
-        std::lock_guard<std::mutex> lock(gHandleMutex);
-        auto it = gInFlightBurstRings.find(static_cast<uint64_t>(burstId));
-        if (it != gInFlightBurstRings.end()) {
-            ring = std::move(it->second);
-            gInFlightBurstRings.erase(it);
-        } else {
-            auto hit = gRingHandles.find(handle);
-            if (hit != gRingHandles.end() && hit->second) {
-                ring = hit->second->ring;
-            }
-        }
-    }
-    if (ring) {
-        ring->releaseBurst(static_cast<uint64_t>(burstId));
-    }
-}
-
 JNIEXPORT jboolean JNICALL
 Java_com_lumapro_camera_camera_NativeRawPipeline_nativeIsVulkanComputeReady(JNIEnv*, jclass) {
     return lumapro::VulkanComputeEngine::instance().isAvailable() ? JNI_TRUE : JNI_FALSE;
@@ -382,6 +236,26 @@ JNIEXPORT jstring JNICALL
 Java_com_lumapro_camera_camera_NativeRawPipeline_nativeGetVulkanEngineSummary(JNIEnv* env, jclass) {
     std::string s = lumapro::VulkanComputeEngine::instance().deviceSummary();
     return env->NewStringUTF(s.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_com_lumapro_camera_camera_NativeRawPipeline_nativeSetVulkanCustomLut3D(
+    JNIEnv* env,
+    jclass,
+    jint size,
+    jbyteArray rgbBytesArr) {
+    if (size < 2 || rgbBytesArr == nullptr) {
+        lumapro::VulkanComputeEngine::instance().setCustomLut3D(0, nullptr, 0);
+        return;
+    }
+    jsize len = env->GetArrayLength(rgbBytesArr);
+    if (len <= 0) {
+        lumapro::VulkanComputeEngine::instance().setCustomLut3D(0, nullptr, 0);
+        return;
+    }
+    std::vector<uint8_t> copy(static_cast<size_t>(len));
+    env->GetByteArrayRegion(rgbBytesArr, 0, len, reinterpret_cast<jbyte*>(copy.data()));
+    lumapro::VulkanComputeEngine::instance().setCustomLut3D(size, copy.data(), copy.size());
 }
 
 JNIEXPORT jobject JNICALL
@@ -402,7 +276,10 @@ Java_com_lumapro_camera_camera_NativeRawPipeline_nativeFinalizeAndDevelopVulkanT
     jfloat upscaleFactor,
     jint presetId,
     jint skinGuard,
+    jboolean applyCustomLut,
+    jfloat lutIntensity,
     jfloatArray gradeFloatsArr,
+    jobject outDngDirectBuf,
     jint outFd) {
     auto entry = lookupHandle(handle);
     if (!entry || !entry->ring) return nullptr;
@@ -431,6 +308,8 @@ Java_com_lumapro_camera_camera_NativeRawPipeline_nativeFinalizeAndDevelopVulkanT
     lumapro::VkGradeParams gp;
     gp.presetId = presetId;
     gp.skinGuard = skinGuard;
+    gp.applyCustomLut = (applyCustomLut == JNI_TRUE);
+    gp.lutIntensity = lutIntensity;
     if (gradeFloatsArr && env->GetArrayLength(gradeFloatsArr) >= 13) {
         float gf[13] = {};
         env->GetFloatArrayRegion(gradeFloatsArr, 0, 13, gf);
@@ -449,15 +328,27 @@ Java_com_lumapro_camera_camera_NativeRawPipeline_nativeFinalizeAndDevelopVulkanT
         gp.timeSeed        = gf[12];
     }
 
+    uint8_t* dngDst = nullptr;
+    size_t dngCap = 0;
+    if (outDngDirectBuf != nullptr) {
+        void* addr = env->GetDirectBufferAddress(outDngDirectBuf);
+        jlong cap = env->GetDirectBufferCapacity(outDngDirectBuf);
+        if (addr != nullptr && cap > 0) {
+            dngDst = static_cast<uint8_t*>(addr);
+            dngCap = static_cast<size_t>(cap);
+        }
+    }
+
     lumapro::NativeVulkanDevelopSummary res = entry->ring->finalizeAndDevelopVulkan(
         blk4, awb, ccm,
         lscCols, lscRows, lscCopy.empty() ? nullptr : lscCopy.data(),
-        photoRawGain, sensorRotation, mirrorX == JNI_TRUE, zoomRatio, upscaleFactor, gp, outFd);
+        photoRawGain, sensorRotation, mirrorX == JNI_TRUE, zoomRatio, upscaleFactor, gp,
+        dngDst, dngCap, outFd);
 
     jclass resCls = env->FindClass("com/lumapro/camera/camera/NativeRawPipeline$NativeVulkanResult");
     if (!resCls) return nullptr;
     jmethodID ctor = env->GetMethodID(
-        resCls, "<init>", "(ZIIIJZIIDDDJ[BLjava/lang/String;)V");
+        resCls, "<init>", "(ZIIIJJZZZIIDDDJ[BLjava/lang/String;)V");
     if (!ctor) {
         env->DeleteLocalRef(resCls);
         return nullptr;
@@ -481,7 +372,10 @@ Java_com_lumapro_camera_camera_NativeRawPipeline_nativeFinalizeAndDevelopVulkanT
         static_cast<jint>(res.outHeight),
         static_cast<jint>(res.refIso),
         static_cast<jlong>(res.refExposureNs),
+        static_cast<jlong>(res.refTimestampNs),
         res.hadHighlightBracket ? JNI_TRUE : JNI_FALSE,
+        res.dngRaw16Written ? JNI_TRUE : JNI_FALSE,
+        res.usedCustomLut ? JNI_TRUE : JNI_FALSE,
         static_cast<jint>(res.keptFrames),
         static_cast<jint>(res.zeroCopyAhbFrames),
         static_cast<jdouble>(res.alignDurationMs),
