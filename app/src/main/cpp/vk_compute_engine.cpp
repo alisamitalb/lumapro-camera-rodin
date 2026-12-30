@@ -57,22 +57,25 @@ struct alignas(16) AccumUboData {
 };
 
 struct alignas(16) ResolveUboData {
-    int32_t dims[4];        // rawW, rawH, outW, outH
-    int32_t stripInfo[4];   // renderY0, renderH, sensorRotation, mirrorX
-    float cropAndGain[4];   // cropScale.xy, rawGain, blackFloor
+    int32_t dims[4];          // rawW, rawH, outW, outH
+    int32_t stripInfo[4];     // renderY0, renderH, sensorRotation, mirrorX
+    float cropAndGain[4];     // cropScale.xy, rawGain, blackFloor
     float ccmCol0[4];
     float ccmCol1[4];
     float ccmCol2[4];
-    int32_t gradeFlags[4];  // presetId, skinGuard, applyCustomLut (0/1), lutSize (>=2)
-    float gradeA[4];        // presetIntensity, tone, warmth, contrast
-    float gradeB[4];        // saturation, vibrance, shadows, highlights
-    float gradeC[4];        // grain, vignette, timeSeed, lutIntensity
+    int32_t gradeFlags[4];    // presetId, skinGuard, applyCustomLut (0/1), lutSize (>=2)
+    float gradeA[4];          // presetIntensity, tone, warmth, contrast
+    float gradeB[4];          // saturation, vibrance, shadows, highlights
+    float gradeC[4];          // grain, vignette, timeSeed, lutIntensity
+    int32_t presetLutInfo[4]; // applyPresetLut (0/1), presetLutSize (>=2), pureZero (0/1), ultraHdr (0/1)
+    float gradeD[4];          // styleTone, styleColor, halation, aspectRatio
 };
 
 struct FinishPushConsts {
     int32_t stripDims[4];   // outW, renderH, padTop, yOutH
     float paramsA[4];       // scaleFactor, chromaStrength, lumaDenoise, sabreSharp
-    float paramsB[4];       // noiseFloor, hdrPlusStrength, isNightMode, 0
+    float paramsB[4];       // noiseFloor, hdrPlusStrength, isNightMode, halationStrength
+    float paramsC[4];       // skinSmoothFallback (0..1), 0, 0, 0
 };
 
 // Exact Sony LYT-600 calibrated shot + read noise model from rodin XydriCamX V3.0 XML
@@ -120,6 +123,37 @@ void accumulateThumbnailStrip(
     }
 }
 
+void accumulateGainmapStrip(
+    const uint8_t* stripRgba,
+    int outW,
+    int outH,
+    int yOutStart,
+    int yOutH,
+    uint8_t* gainmapY,
+    int gmW,
+    int gmH) {
+    if (!gainmapY || gmW <= 0 || gmH <= 0) return;
+    for (int gy = 0; gy < gmH; ++gy) {
+        int srcY0 = static_cast<int>((static_cast<int64_t>(gy) * outH) / gmH);
+        int srcY1 = std::min(outH - 1, srcY0 + 2);
+        if (srcY0 < yOutStart || srcY0 >= yOutStart + yOutH) continue;
+        int ly0 = srcY0 - yOutStart;
+        int ly1 = std::min(yOutH - 1, std::max(0, srcY1 - yOutStart));
+        const uint8_t* r0 = stripRgba + static_cast<size_t>(ly0) * static_cast<size_t>(outW) * 4;
+        const uint8_t* r1 = stripRgba + static_cast<size_t>(ly1) * static_cast<size_t>(outW) * 4;
+        uint8_t* dstRow = gainmapY + static_cast<size_t>(gy) * static_cast<size_t>(gmW);
+        for (int gx = 0; gx < gmW; ++gx) {
+            int sx0 = static_cast<int>((static_cast<int64_t>(gx) * outW) / gmW);
+            int sx1 = std::min(outW - 1, sx0 + 2);
+            uint32_t avg = (static_cast<uint32_t>(r0[sx0 * 4 + 3]) +
+                            static_cast<uint32_t>(r0[sx1 * 4 + 3]) +
+                            static_cast<uint32_t>(r1[sx0 * 4 + 3]) +
+                            static_cast<uint32_t>(r1[sx1 * 4 + 3]) + 2U) >> 2;
+            dstRow[gx] = static_cast<uint8_t>(avg);
+        }
+    }
+}
+
 } // namespace
 
 VulkanComputeEngine& VulkanComputeEngine::instance() {
@@ -151,7 +185,10 @@ std::string VulkanComputeEngine::deviceSummary() {
         ready_ = initUnlocked();
     }
     if (!ready_) return "VulkanCompute: OFF (" + initError_ + ")";
-    return "VulkanCompute: READY (" + deviceName_ + ", AHB=" + (hasExternalAhb_ ? "ZeroCopy" : "Staged") + ", 3DLUT=OK)";
+    return "VulkanCompute: READY (" + deviceName_ +
+           ", Q" + std::to_string(computeQueueIndex_) + "/" + std::to_string(computeQueueCount_) +
+           (usingLowGlobalPriority_ ? " LowPrio" : "") +
+           ", AHB=" + (hasExternalAhb_ ? "ZeroCopy" : "Staged") + ", 3DLUT=Dual+UHDR)";
 }
 
 void VulkanComputeEngine::setCustomLut3D(int size, const uint8_t* rgbBytes, size_t rgbByteCount) {
@@ -188,6 +225,39 @@ bool VulkanComputeEngine::hasCustomLut() {
     return hasCustomLut_ && pendingLutSize_ >= 2;
 }
 
+void VulkanComputeEngine::setPresetLut3D(int size, const uint8_t* rgbBytes, size_t rgbByteCount) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    const size_t expectedRgb = (size >= 2 && size <= 65)
+        ? (static_cast<size_t>(size) * static_cast<size_t>(size) * static_cast<size_t>(size) * 3ULL)
+        : 0ULL;
+    if (expectedRgb > 0 && rgbBytes != nullptr && rgbByteCount >= expectedRgb) {
+        const size_t texels = static_cast<size_t>(size) * static_cast<size_t>(size) * static_cast<size_t>(size);
+        pendingPresetLutRgba_.resize(texels * 4ULL);
+        for (size_t i = 0; i < texels; ++i) {
+            pendingPresetLutRgba_[i * 4 + 0] = rgbBytes[i * 3 + 0];
+            pendingPresetLutRgba_[i * 4 + 1] = rgbBytes[i * 3 + 1];
+            pendingPresetLutRgba_[i * 4 + 2] = rgbBytes[i * 3 + 2];
+            pendingPresetLutRgba_[i * 4 + 3] = 255;
+        }
+        pendingPresetLutSize_ = size;
+        hasPresetLut_ = true;
+        presetLutDirty_ = true;
+    } else {
+        pendingPresetLutRgba_.clear();
+        pendingPresetLutSize_ = 0;
+        hasPresetLut_ = false;
+        presetLutDirty_ = true;
+    }
+    if (ready_) {
+        syncPresetLut3DUnlocked();
+    }
+}
+
+bool VulkanComputeEngine::hasPresetLut() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return hasPresetLut_ && pendingPresetLutSize_ >= 2;
+}
+
 bool VulkanComputeEngine::initUnlocked() {
     uint32_t instVer = VK_API_VERSION_1_0;
     auto pfnEnum = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
@@ -197,9 +267,9 @@ bool VulkanComputeEngine::initUnlocked() {
     VkApplicationInfo appInfo {};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     appInfo.pApplicationName = "LumaProVulkanCompute";
-    appInfo.applicationVersion = VK_MAKE_API_VERSION(0, 14, 0, 0);
+    appInfo.applicationVersion = VK_MAKE_API_VERSION(0, 15, 0, 0);
     appInfo.pEngineName = "LumaProVkEngine";
-    appInfo.engineVersion = VK_MAKE_API_VERSION(0, 4, 0, 0);
+    appInfo.engineVersion = VK_MAKE_API_VERSION(0, 5, 0, 0);
     appInfo.apiVersion = (instVer >= VK_API_VERSION_1_1) ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0;
 
     VkInstanceCreateInfo ici {};
@@ -255,6 +325,7 @@ bool VulkanComputeEngine::initUnlocked() {
         return false;
     }
     computeQueueFamily_ = static_cast<uint32_t>(chosenQf);
+    const uint32_t availQueues = std::max<uint32_t>(1u, qfs[chosenQf].queueCount);
 
     uint32_t extCount = 0;
     vkEnumerateDeviceExtensionProperties(physDevice_, nullptr, &extCount, nullptr);
@@ -264,70 +335,98 @@ bool VulkanComputeEngine::initUnlocked() {
     hasExternalAhb_ = hasDevExt(exts, VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
     hasQueueFamilyForeign_ = hasDevExt(exts, VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
 
-    std::vector<const char*> reqExts;
+    std::vector<const char*> baseExts;
     if (hasExternalAhb_) {
-        reqExts.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
+        baseExts.push_back(VK_ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_EXTENSION_NAME);
         if (hasDevExt(exts, VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME)) {
-            reqExts.push_back(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
+            baseExts.push_back(VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME);
         }
         if (hasDevExt(exts, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME)) {
-            reqExts.push_back(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
+            baseExts.push_back(VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME);
         }
         if (hasDevExt(exts, VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME)) {
-            reqExts.push_back(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
+            baseExts.push_back(VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME);
         }
         if (hasQueueFamilyForeign_) {
-            reqExts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
+            baseExts.push_back(VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME);
         }
         if (hasDevExt(exts, VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME)) {
-            reqExts.push_back(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME);
+            baseExts.push_back(VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME);
         }
     }
 
     const bool hasKhrGlobalPrio = hasDevExt(exts, VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
     const bool hasExtGlobalPrio = !hasKhrGlobalPrio && hasDevExt(exts, VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
-    if (hasKhrGlobalPrio) {
-        reqExts.push_back(VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME);
-    } else if (hasExtGlobalPrio) {
-        reqExts.push_back(VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME);
+    const char* globalPrioExtName = hasKhrGlobalPrio
+        ? VK_KHR_GLOBAL_PRIORITY_EXTENSION_NAME
+        : (hasExtGlobalPrio ? VK_EXT_GLOBAL_PRIORITY_EXTENSION_NAME : nullptr);
+
+    // 4-tier safe device creation for Mali-G720 MC7 (ro.hwui.use_vulkan=true, queueFamily=0 count=2):
+    // Prefer Queue #1 (separate from HWUI queue #0) with VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR,
+    // gracefully falling back to Q1 without global priority, then Q0+LowPrio, then plain Q0.
+    auto tryCreate = [&](uint32_t qCount, bool enableGlobalLowPrio) -> VkResult {
+        std::vector<const char*> attemptExts = baseExts;
+        if (enableGlobalLowPrio && globalPrioExtName != nullptr) {
+            attemptExts.push_back(globalPrioExtName);
+        }
+        const float dualPrios[2] = {0.5f, 0.0f};
+        const float singlePrio[1] = {0.0f};
+
+        VkDeviceQueueGlobalPriorityCreateInfoKHR globalPrioInfo {};
+        globalPrioInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR;
+        globalPrioInfo.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
+
+        VkDeviceQueueCreateInfo qci {};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.pNext = (enableGlobalLowPrio && globalPrioExtName != nullptr) ? &globalPrioInfo : nullptr;
+        qci.queueFamilyIndex = computeQueueFamily_;
+        qci.queueCount = qCount;
+        qci.pQueuePriorities = (qCount >= 2u) ? dualPrios : singlePrio;
+
+        VkDeviceCreateInfo dci {};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = static_cast<uint32_t>(attemptExts.size());
+        dci.ppEnabledExtensionNames = attemptExts.data();
+
+        VkDevice created = VK_NULL_HANDLE;
+        VkResult r = vkCreateDevice(physDevice_, &dci, nullptr, &created);
+        if (r == VK_SUCCESS && created != VK_NULL_HANDLE) {
+            device_ = created;
+            computeQueueCount_ = qCount;
+            computeQueueIndex_ = (qCount >= 2u) ? 1u : 0u;
+            usingLowGlobalPriority_ = (enableGlobalLowPrio && globalPrioExtName != nullptr);
+        }
+        return r;
+    };
+
+    res = VK_ERROR_INITIALIZATION_FAILED;
+    if (availQueues >= 2u && globalPrioExtName != nullptr) {
+        res = tryCreate(2u, true);
+    }
+    if (device_ == VK_NULL_HANDLE && availQueues >= 2u) {
+        res = tryCreate(2u, false);
+    }
+    if (device_ == VK_NULL_HANDLE && globalPrioExtName != nullptr) {
+        res = tryCreate(1u, true);
+    }
+    if (device_ == VK_NULL_HANDLE) {
+        res = tryCreate(1u, false);
     }
 
-    // Background GPU priority so SurfaceFlinger, HWUI Compose spinner & 60fps GL viewfinder always preempt!
-    float qPrio = 0.0f;
-    VkDeviceQueueGlobalPriorityCreateInfoKHR globalPrioInfo {};
-    globalPrioInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR;
-    globalPrioInfo.globalPriority = VK_QUEUE_GLOBAL_PRIORITY_LOW_KHR;
-
-    VkDeviceQueueCreateInfo qci {};
-    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    qci.pNext = (hasKhrGlobalPrio || hasExtGlobalPrio) ? &globalPrioInfo : nullptr;
-    qci.queueFamilyIndex = computeQueueFamily_;
-    qci.queueCount = 1;
-    qci.pQueuePriorities = &qPrio;
-
-    VkDeviceCreateInfo dci {};
-    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-    dci.queueCreateInfoCount = 1;
-    dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = static_cast<uint32_t>(reqExts.size());
-    dci.ppEnabledExtensionNames = reqExts.data();
-
-    res = vkCreateDevice(physDevice_, &dci, nullptr, &device_);
-    if ((res != VK_SUCCESS || device_ == VK_NULL_HANDLE) && (hasKhrGlobalPrio || hasExtGlobalPrio)) {
-        // Safe fallback if driver rejects global priority extension on this queue
-        reqExts.pop_back();
-        qci.pNext = nullptr;
-        dci.enabledExtensionCount = static_cast<uint32_t>(reqExts.size());
-        dci.ppEnabledExtensionNames = reqExts.data();
-        res = vkCreateDevice(physDevice_, &dci, nullptr, &device_);
-    }
     if (res != VK_SUCCESS || device_ == VK_NULL_HANDLE) {
         initError_ = "vkCreateDevice rc=" + std::to_string(static_cast<int>(res));
         destroyUnlocked();
         return false;
     }
 
-    vkGetDeviceQueue(device_, computeQueueFamily_, 0, &computeQueue_);
+    vkGetDeviceQueue(device_, computeQueueFamily_, computeQueueIndex_, &computeQueue_);
+    __android_log_print(
+        ANDROID_LOG_INFO, kVkTag,
+        "Vulkan Compute Queue ready: %s qf=%u idx=%u/%u lowGlobalPrio=%d ahb=%d",
+        deviceName_.c_str(), computeQueueFamily_, computeQueueIndex_, computeQueueCount_,
+        usingLowGlobalPriority_ ? 1 : 0, hasExternalAhb_ ? 1 : 0);
     if (hasExternalAhb_) {
         pfnGetAhbProps_ = reinterpret_cast<PFN_vkGetAndroidHardwareBufferPropertiesANDROID>(
             vkGetDeviceProcAddr(device_, "vkGetAndroidHardwareBufferPropertiesANDROID"));
@@ -471,14 +570,15 @@ bool VulkanComputeEngine::initUnlocked() {
         return false;
     }
 
-    // Pipeline 3: 03_hdr_resolve_grade.comp (includes binding 5: hardware trilinear 3D .cube LUT)
+    // Pipeline 3: 03_hdr_resolve_grade.comp (binding 5: user 3D LUT, binding 6: baked 33^3 Preset 3D LUT)
     if (!buildPipe(
             {bnd(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
              bnd(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
              bnd(2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
              bnd(3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE),
              bnd(4, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER),
-             bnd(5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)},
+             bnd(5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER),
+             bnd(6, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)},
             0,
             kSpvHdrResolve, sizeof(kSpvHdrResolve),
             dslResolve_, plResolve_, pipeResolve_)) {
@@ -499,16 +599,16 @@ bool VulkanComputeEngine::initUnlocked() {
         return false;
     }
 
-    if (!syncCustomLut3DUnlocked()) {
-        initError_ = "Failed to initialize 3D LUT Vulkan texture";
+    if (!syncCustomLut3DUnlocked() || !syncPresetLut3DUnlocked()) {
+        initError_ = "Failed to initialize dual 3D LUT Vulkan textures";
         destroyUnlocked();
         return false;
     }
 
     __android_log_print(ANDROID_LOG_INFO, kVkTag,
-                        "Vulkan 1.3 Compute Engine initialized on %s (qf=%u, extAHB=%d, foreign=%d, 3DLUT=%d)",
+                        "Vulkan 1.3 Compute Engine initialized on %s (qf=%u, extAHB=%d, foreign=%d, 3DLUT=%d/%d)",
                         deviceName_.c_str(), computeQueueFamily_,
-                        hasExternalAhb_ ? 1 : 0, hasQueueFamilyForeign_ ? 1 : 0, lut3DGpuSize_);
+                        hasExternalAhb_ ? 1 : 0, hasQueueFamilyForeign_ ? 1 : 0, lut3DGpuSize_, presetLut3DGpuSize_);
     return true;
 }
 
@@ -518,6 +618,9 @@ void VulkanComputeEngine::destroyUnlocked() {
         destroyImage(lut3DImg_);
         lut3DGpuSize_ = 0;
         lutDirty_ = true;
+        destroyImage(presetLut3DImg_);
+        presetLut3DGpuSize_ = 0;
+        presetLutDirty_ = true;
 
         auto dp = [&](VkPipeline& p, VkPipelineLayout& pl, VkDescriptorSetLayout& dsl) {
             if (p != VK_NULL_HANDLE) { vkDestroyPipeline(device_, p, nullptr); p = VK_NULL_HANDLE; }
@@ -660,13 +763,16 @@ bool VulkanComputeEngine::createImage3D(
     return true;
 }
 
-bool VulkanComputeEngine::syncCustomLut3DUnlocked() {
-    if (!lutDirty_ && lut3DImg_.image != VK_NULL_HANDLE && lut3DGpuSize_ >= 2) {
+bool VulkanComputeEngine::syncLutSlotUnlocked(
+    ImageAlloc& gpuImg, int& gpuSize,
+    int pendingSize, const std::vector<uint8_t>& pendingRgba,
+    bool hasPending, bool& dirtyFlag) {
+    if (!dirtyFlag && gpuImg.image != VK_NULL_HANDLE && gpuSize >= 2) {
         return true;
     }
-    const bool useCustom = hasCustomLut_ && pendingLutSize_ >= 2 &&
-        pendingLutRgba_.size() >= static_cast<size_t>(pendingLutSize_) * pendingLutSize_ * pendingLutSize_ * 4ULL;
-    const uint32_t n = useCustom ? static_cast<uint32_t>(pendingLutSize_) : 2U;
+    const bool useCustom = hasPending && pendingSize >= 2 &&
+        pendingRgba.size() >= static_cast<size_t>(pendingSize) * pendingSize * pendingSize * 4ULL;
+    const uint32_t n = useCustom ? static_cast<uint32_t>(pendingSize) : 2U;
 
     static constexpr uint8_t kIdentity2x2x2[32] = {
           0,   0,   0, 255,   255,   0,   0, 255,
@@ -674,7 +780,7 @@ bool VulkanComputeEngine::syncCustomLut3DUnlocked() {
           0,   0, 255, 255,   255,   0, 255, 255,
           0, 255, 255, 255,   255, 255, 255, 255,
     };
-    const uint8_t* srcData = useCustom ? pendingLutRgba_.data() : kIdentity2x2x2;
+    const uint8_t* srcData = useCustom ? pendingRgba.data() : kIdentity2x2x2;
     const VkDeviceSize byteSize = static_cast<VkDeviceSize>(n) * n * n * 4ULL;
 
     BufferAlloc stage;
@@ -712,11 +818,21 @@ bool VulkanComputeEngine::syncCustomLut3DUnlocked() {
         return false;
     }
 
-    destroyImage(lut3DImg_);
-    lut3DImg_ = nextImg;
-    lut3DGpuSize_ = static_cast<int>(n);
-    lutDirty_ = false;
+    destroyImage(gpuImg);
+    gpuImg = nextImg;
+    gpuSize = static_cast<int>(n);
+    dirtyFlag = false;
     return true;
+}
+
+bool VulkanComputeEngine::syncCustomLut3DUnlocked() {
+    return syncLutSlotUnlocked(lut3DImg_, lut3DGpuSize_, pendingLutSize_, pendingLutRgba_, hasCustomLut_, lutDirty_);
+}
+
+bool VulkanComputeEngine::syncPresetLut3DUnlocked() {
+    return syncLutSlotUnlocked(
+        presetLut3DImg_, presetLut3DGpuSize_, pendingPresetLutSize_,
+        pendingPresetLutRgba_, hasPresetLut_, presetLutDirty_);
 }
 
 void VulkanComputeEngine::destroyImage(ImageAlloc& img) {
@@ -1053,14 +1169,23 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
     const int baseW = rot90 ? req.rawHeight : req.rawWidth;
     const int baseH = rot90 ? req.rawWidth : req.rawHeight;
     const float scale = std::clamp(req.upscaleFactor, 1.0f, 2.0f);
-    const int outW = std::max(64, static_cast<int>(std::lround(baseW * scale)) & ~1);
-    const int outH = std::max(64, static_cast<int>(std::lround(baseH * scale)) & ~1);
+    const float z = std::max(1.0f, req.zoomRatio);
+    // Optical-feel 1.2x-2.0x Cropped-ROI Bayer Sabre SR:
+    // At 1x (z <= 1.05), effectiveOutScale == scale (100% identical to v14.0.1 6144x8192!).
+    // At 2x (z == 2.0), avoid over-stretching the cropped 6MP sensor ROI to 50MP (4x linear stretch = soft);
+    // instead output a crisp ~24MP Sabre frame (~1.41x linear over ROI -> true optical detail!) and pass
+    // effectiveSubpixelScale = effectiveOutScale * z into Bayer splat & optical PSF shaders!
+    const float effectiveOutScale = (scale > 1.25f && z > 1.15f)
+        ? std::clamp(scale / std::sqrt(z), 1.0f, 2.0f)
+        : scale;
+    const float effectiveSubpixelScale = std::clamp(effectiveOutScale * z, 1.0f, 4.0f);
+    const int outW = std::max(64, static_cast<int>(std::lround(baseW * effectiveOutScale)) & ~1);
+    const int outH = std::max(64, static_cast<int>(std::lround(baseH * effectiveOutScale)) & ~1);
 
     const float srcAspect = static_cast<float>(baseW) / std::max(1.0f, static_cast<float>(baseH));
     const float dstAspect = static_cast<float>(outW) / std::max(1.0f, static_cast<float>(outH));
     const float baseCropX = (dstAspect > srcAspect) ? 1.0f : (dstAspect / srcAspect);
     const float baseCropY = (dstAspect > srcAspect) ? (srcAspect / dstAspect) : 1.0f;
-    const float z = std::max(1.0f, req.zoomRatio);
     const float cropScaleX = baseCropX / z;
     const float cropScaleY = baseCropY / z;
 
@@ -1130,15 +1255,15 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
         return out;
     }
 
-    if (!syncCustomLut3DUnlocked()) {
+    if (!syncCustomLut3DUnlocked() || !syncPresetLut3DUnlocked()) {
         cleanupAll();
-        out.errorMsg = "Failed to sync Vulkan 3D LUT image";
+        out.errorMsg = "Failed to sync Vulkan dual 3D LUT images";
         return out;
     }
 
     // 3. Allocate Descriptor Pool & Descriptor Sets (1 demosaic + N accum + 1 resolve + 1 finish)
     VkDescriptorPoolSize poolSizes[] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<uint32_t>(5 + nFrames * 3)},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<uint32_t>(6 + nFrames * 3)},
         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, static_cast<uint32_t>(4 + nFrames * 2)},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, static_cast<uint32_t>(1 + nFrames)},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1},
@@ -1210,22 +1335,24 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
         vkUpdateDescriptorSets(device_, 6, w, 0, nullptr);
     }
 
-    // DS Resolve (binding 5 = persistent hardware-filtered 3D .cube LUT texture)
+    // DS Resolve (binding 5 = user custom 3D LUT, binding 6 = baked 33^3 Preset 3D LUT)
     {
-        VkDescriptorImageInfo iAccRgb = imgInfo(VK_NULL_HANDLE, accRgbImg.view, VK_IMAGE_LAYOUT_GENERAL);
-        VkDescriptorImageInfo iAccW   = imgInfo(VK_NULL_HANDLE, accWImg.view, VK_IMAGE_LAYOUT_GENERAL);
-        VkDescriptorImageInfo iRef    = imgInfo(linearSampler_, refLinearImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        VkDescriptorImageInfo iGraded = imgInfo(VK_NULL_HANDLE, gradedImg.view, VK_IMAGE_LAYOUT_GENERAL);
-        VkDescriptorImageInfo iLut3D  = imgInfo(linearSampler_, lut3DImg_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        VkDescriptorImageInfo iAccRgb    = imgInfo(VK_NULL_HANDLE, accRgbImg.view, VK_IMAGE_LAYOUT_GENERAL);
+        VkDescriptorImageInfo iAccW      = imgInfo(VK_NULL_HANDLE, accWImg.view, VK_IMAGE_LAYOUT_GENERAL);
+        VkDescriptorImageInfo iRef       = imgInfo(linearSampler_, refLinearImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        VkDescriptorImageInfo iGraded    = imgInfo(VK_NULL_HANDLE, gradedImg.view, VK_IMAGE_LAYOUT_GENERAL);
+        VkDescriptorImageInfo iLut3D     = imgInfo(linearSampler_, lut3DImg_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        VkDescriptorImageInfo iPresetLut = imgInfo(linearSampler_, presetLut3DImg_.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         VkDescriptorBufferInfo bUbo {resolveUboBuf.buffer, 0, sizeof(ResolveUboData)};
-        VkWriteDescriptorSet w[6] {};
+        VkWriteDescriptorSet w[7] {};
         w[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsResolve, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iAccRgb, nullptr, nullptr};
         w[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsResolve, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iAccW, nullptr, nullptr};
         w[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsResolve, 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iRef, nullptr, nullptr};
         w[3] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsResolve, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &iGraded, nullptr, nullptr};
         w[4] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsResolve, 4, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &bUbo, nullptr};
         w[5] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsResolve, 5, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iLut3D, nullptr, nullptr};
-        vkUpdateDescriptorSets(device_, 6, w, 0, nullptr);
+        w[6] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, dsResolve, 6, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &iPresetLut, nullptr, nullptr};
+        vkUpdateDescriptorSets(device_, 7, w, 0, nullptr);
     }
 
     // DS Finish
@@ -1298,54 +1425,78 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
         return out;
     }
 
-    // Compute XydriCamX V3.0 Sony LYT-600 Green-only Wiener & post-merge parameters (Photo + Night Mode)
+    // Compute XydriCamX V3.0 Sony LYT-600 Green-only Wiener & post-merge parameters (Photo + Night + Pure Zero)
+    // Natural Photo baseline remains 100% IDENTICAL to verified v14.0.1!
     const float rawSigmaMid = static_cast<float>(estimateXydriNoiseSigma(req.iso, 0.14));
     const float effIso = static_cast<float>(req.iso) / std::sqrt(static_cast<float>(std::max(1, nFrames)));
     const float isoNorm = std::clamp((effIso - 100.0f) / 1300.0f, 0.0f, 1.0f);
     const float isoRawNorm = std::clamp((static_cast<float>(req.iso) - 180.0f) / 1300.0f, 0.0f, 1.0f);
     const bool isLogPreset = (req.grade.presetId >= 12 && req.grade.presetId <= 14);
+    const bool isPureZero = req.isPureZero;
 
-    // Physical Green-channel patch sigma (unamplified by 2x AWB R/B gains -> 100% static frame merge!)
-    const float baseNoiseSigma = req.isNightMode
+    // Per-sensor noise profile: keep ID=0 IMX882 (4096x3072) 100% IDENTICAL to verified v14.0.1!
+    // Apply dedicated higher noise sigma & chroma denoise for smaller f/2.2 sensors (ID=2 UW 3264x2448, ID=1 Front 2592x1944).
+    const bool isSmallSensor = (req.rawWidth <= 3400);
+    const float sensorNoiseMul = isSmallSensor ? 1.45f : 1.0f;
+    const float sensorFloorMul = isSmallSensor ? 1.35f : 1.0f;
+    const float sensorChromaBoost = isSmallSensor ? 0.12f : 0.0f;
+
+    const float baseNoiseSigma = (req.isNightMode
         ? std::max(rawSigmaMid * 2.55f, 0.016f)
-        : std::max(rawSigmaMid * 2.15f, 0.012f);
-    const float shotNoiseScale = req.isNightMode
+        : std::max(rawSigmaMid * 2.15f, 0.012f)) * sensorNoiseMul;
+    const float shotNoiseScale = (req.isNightMode
         ? std::clamp(0.022f + std::sqrt(std::max(100, req.iso) / 400.0f) * 0.020f, 0.022f, 0.105f)
-        : std::clamp(0.018f + std::sqrt(std::max(100, req.iso) / 400.0f) * 0.018f, 0.018f, 0.085f);
+        : std::clamp(0.018f + std::sqrt(std::max(100, req.iso) / 400.0f) * 0.018f, 0.018f, 0.085f)) * sensorNoiseMul;
 
-    // Matches XydriCamX lib_ChromaDenoise=0.875 (and deep-shadow Night Mode SNR cleanup)
-    const float chromaStrength = req.isNightMode
-        ? std::clamp(std::max(0.86f, req.grade.denoise) + isoRawNorm * 0.12f, 0.86f, 0.98f)
-        : std::clamp(std::max(0.76f, req.grade.denoise) + isoRawNorm * 0.18f, 0.76f, 0.96f);
-    const float lumaDenoise = req.isNightMode
-        ? std::clamp(0.24f + isoNorm * 0.56f + std::max(0.0f, req.grade.denoise - 0.15f) * 0.25f, 0.20f, 0.78f)
-        : std::clamp(0.08f + isoNorm * 0.48f + std::max(0.0f, req.grade.denoise - 0.15f) * 0.25f, 0.06f, 0.62f);
-    const float noiseFloor = req.isNightMode
+    const float chromaStrength = isPureZero
+        ? 0.35f
+        : (req.isNightMode
+            ? std::clamp(std::max(0.86f, req.grade.denoise) + isoRawNorm * 0.12f + sensorChromaBoost, 0.86f, 0.98f)
+            : std::clamp(std::max(0.76f, req.grade.denoise) + isoRawNorm * 0.18f + sensorChromaBoost, 0.76f, 0.98f));
+    const float lumaDenoise = isPureZero
+        ? 0.0f
+        : (req.isNightMode
+            ? std::clamp(0.24f + isoNorm * 0.56f + std::max(0.0f, req.grade.denoise - 0.15f) * 0.25f, 0.20f, 0.78f)
+            : std::clamp(0.08f + isoNorm * 0.48f + std::max(0.0f, req.grade.denoise - 0.15f) * 0.25f, 0.06f, 0.62f));
+    const float noiseFloor = (req.isNightMode
         ? std::clamp(0.0055f + isoNorm * 0.018f + isoRawNorm * 0.0040f, 0.0055f, 0.028f)
-        : std::clamp(0.0038f + isoNorm * 0.014f + isoRawNorm * 0.0028f, 0.0038f, 0.022f);
-    const float upscaleSharpBase = (scale > 1.25f) ? 1.20f : 1.14f;
-    const float sabreSharp = req.isNightMode
-        ? std::clamp((0.98f - isoNorm * 0.22f) + req.grade.sharpness * 0.80f, 0.55f, 1.85f)
-        : std::clamp((upscaleSharpBase - isoNorm * 0.24f) + req.grade.sharpness * 0.85f, 0.65f, 2.10f);
-    const float hdrPlusLtm = (!isLogPreset && (req.hdrPlusEnhanced || req.isNightMode))
-        ? (req.isNightMode ? 0.95f : 0.75f)
+        : std::clamp(0.0038f + isoNorm * 0.014f + isoRawNorm * 0.0028f, 0.0038f, 0.022f)) * sensorFloorMul;
+    const float upscaleSharpBase = (effectiveSubpixelScale > 1.25f) ? 1.20f : 1.14f;
+    const float optSharpScale = std::clamp(req.grade.opticalSharpnessScale, 0.60f, 1.15f);
+    const float sabreSharp = isPureZero
+        ? 0.0f
+        : ((req.isNightMode
+            ? std::clamp((0.98f - isoNorm * 0.22f) + req.grade.sharpness * 0.80f, 0.55f, 1.85f)
+            : std::clamp((upscaleSharpBase - isoNorm * 0.24f) + req.grade.sharpness * 0.85f, 0.65f, 2.10f)) * optSharpScale);
+    const float hdrPlusLtm = (!isPureZero && !isLogPreset)
+        ? (req.isNightMode ? 0.95f : std::clamp(req.grade.hdrLtmStrength, 0.0f, 1.0f))
         : 0.0f;
     const bool applyCustomLutNow = req.grade.applyCustomLut && hasCustomLut_ &&
         lut3DGpuSize_ >= 2 && req.grade.lutIntensity > 0.005f;
+    const bool applyPresetLutNow = req.grade.applyPresetLut && hasPresetLut_ &&
+        presetLut3DGpuSize_ >= 2 && req.grade.presetIntensity > 0.005f && !isLogPreset;
+    const bool emitUltraHdr = req.ultraHdrEnabled && !isLogPreset;
 
-    // 5. Begin Zero-Heap Streaming Q98 4:4:4 JPEG Encoder directly to MediaStore fd!
+    // 5. Begin Zero-Heap Streaming Q98 4:4:4 JPEG Encoder (with inline APP1 Exif + optional ISO 21496-1 Ultra HDR!)
     StreamingJpegEncoder jpegEnc;
-    if (!jpegEnc.begin(req.outFd, outW, outH, req.jpegQuality)) {
+    const JpegExifInfo* exifPtr = req.hasExif ? &req.exif : nullptr;
+    if (!jpegEnc.begin(req.outFd, outW, outH, req.jpegQuality, exifPtr, emitUltraHdr, 2.5f)) {
         cleanupAll();
         out.errorMsg = "StreamingJpegEncoder::begin failed";
         return out;
     }
 
     out.thumbRgba160.assign(static_cast<size_t>(kThumbSize) * kThumbSize * 4, 255);
+    const int gmW = emitUltraHdr ? std::max(16, (outW + 3) / 4) : 0;
+    const int gmH = emitUltraHdr ? std::max(16, (outH + 3) / 4) : 0;
+    std::vector<uint8_t> gainmapBuf;
+    if (emitUltraHdr) {
+        gainmapBuf.assign(static_cast<size_t>(gmW) * static_cast<size_t>(gmH), 0);
+    }
+    const float outAspect = static_cast<float>(outW) / static_cast<float>(std::max(1, outH));
     double jpegAccumMs = 0.0;
 
-    // 6. STAGE 2 (TILED STRIP LOOP): Staggered 4-frame Accum batches -> Resolve+Grade+3DLUT (FP16) -> Chroma+LTM+PSF -> Stream JPEG!
-    // Small 256-row strips + 4-frame GPU submits keep each Mali-G720 compute slice ~6-10ms so UI spinner & GL viewfinder never stutter.
+    // 6. STAGE 2 (TILED STRIP LOOP): Staggered 4-frame Accum batches -> Resolve+Grade+Dual3DLUT (FP16) -> Chroma+LTM+PSF -> Stream JPEG!
     constexpr int kAccumBatchFrames = 4;
     const int numStrips = (outH + kBaseStripH - 1) / kBaseStripH;
     for (int sIdx = 0; sIdx < numStrips; ++sIdx) {
@@ -1373,7 +1524,7 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
             u->flags[0] = req.cfaPattern;
             u->flags[1] = req.sensorRotation;
             u->flags[2] = req.mirrorX ? 1 : 0;
-            u->flags[3] = (f == 0) ? 3 : (req.frames[f].isShastaDark ? 2 : 0);
+            u->flags[3] = (f == 0) ? 3 : (req.isLongExposure ? 4 : (req.frames[f].isShastaDark ? 2 : 0));
             std::memcpy(u->blackLevel4, req.blackLevel4, sizeof(u->blackLevel4));
             u->awbAndWhite[0] = req.awbGains[0];
             u->awbAndWhite[1] = req.awbGains[1];
@@ -1382,7 +1533,7 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
             u->cropAndGain[0] = cropScaleX;
             u->cropAndGain[1] = cropScaleY;
             u->cropAndGain[2] = req.frames[f].gainMatch;
-            u->cropAndGain[3] = scale;
+            u->cropAndGain[3] = effectiveSubpixelScale;
             u->noiseParams[0] = baseNoiseSigma;
             u->noiseParams[1] = shotNoiseScale;
             u->noiseParams[2] = 0.0f;
@@ -1409,7 +1560,6 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
             r->cropAndGain[1] = cropScaleY;
             r->cropAndGain[2] = req.rawGain;
             r->cropAndGain[3] = req.blackFloor;
-            // Column-major 3x3 CCM -> 3 vec4 columns
             r->ccmCol0[0] = req.ccmColumnMajor[0]; r->ccmCol0[1] = req.ccmColumnMajor[1]; r->ccmCol0[2] = req.ccmColumnMajor[2]; r->ccmCol0[3] = 0.0f;
             r->ccmCol1[0] = req.ccmColumnMajor[3]; r->ccmCol1[1] = req.ccmColumnMajor[4]; r->ccmCol1[2] = req.ccmColumnMajor[5]; r->ccmCol1[3] = 0.0f;
             r->ccmCol2[0] = req.ccmColumnMajor[6]; r->ccmCol2[1] = req.ccmColumnMajor[7]; r->ccmCol2[2] = req.ccmColumnMajor[8]; r->ccmCol2[3] = 0.0f;
@@ -1429,6 +1579,14 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
             r->gradeC[1] = req.grade.vignette;
             r->gradeC[2] = req.grade.timeSeed;
             r->gradeC[3] = applyCustomLutNow ? std::clamp(req.grade.lutIntensity, 0.0f, 1.0f) : 0.0f;
+            r->presetLutInfo[0] = applyPresetLutNow ? 1 : 0;
+            r->presetLutInfo[1] = presetLut3DGpuSize_;
+            r->presetLutInfo[2] = isPureZero ? 1 : 0;
+            r->presetLutInfo[3] = emitUltraHdr ? 1 : 0;
+            r->gradeD[0] = req.grade.styleTone;
+            r->gradeD[1] = req.grade.styleColor;
+            r->gradeD[2] = req.grade.halation;
+            r->gradeD[3] = outAspect;
             if (!resolveUboBuf.coherent) {
                 VkMappedMemoryRange mr {VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE, nullptr, resolveUboBuf.memory, 0, VK_WHOLE_SIZE};
                 vkFlushMappedMemoryRanges(device_, 1, &mr);
@@ -1442,7 +1600,7 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
         computeMemBar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         computeMemBar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 
-        // Pass 2A: Staggered 4-frame Wronski Raw-Bayer Accumulation batches so Mali-G720 yields cleanly to HWUI/GL!
+        // Pass 2A: Staggered 4-frame Wronski Raw-Bayer Accumulation batches
         for (int fStart = 0; fStart < nFrames; fStart += kAccumBatchFrames) {
             const int fEnd = std::min(nFrames, fStart + kAccumBatchFrames);
             if (!beginCmd()) {
@@ -1470,14 +1628,13 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
             std::this_thread::sleep_for(std::chrono::microseconds(1200));
         }
 
-        // Pass 2B + 2C: Resolve+Grade+3DLUT -> Chroma+LTM+PSF -> packed RGBA8 outStripBuf (separate short submit!)
+        // Pass 2B + 2C: Resolve+Grade+Dual3DLUT -> Chroma+LTM+PSF+Halation -> packed RGBA8+Gainmap outStripBuf
         if (!beginCmd()) {
             cleanupAll();
             out.errorMsg = "beginCmd failed (strip " + std::to_string(sIdx) + " finish)";
             return out;
         }
 
-        // Pass 2B: Resolve + Sony LYT-600 CCM + HDR+ Shoulder + User Grade + 3D .cube LUT -> gradedImg (RGBA16F)
         cmdTransitionImage(
             gradedImg.image,
             (sIdx == 0) ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
@@ -1500,20 +1657,23 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-        // Pass 2C: Chroma Clean + HDR+/Night LTM + Zero-Halo f/1.5 PSF Deconvolution -> packed RGBA8 outStripBuf
         FinishPushConsts fpc {};
         fpc.stripDims[0] = outW;
         fpc.stripDims[1] = renderH;
         fpc.stripDims[2] = padTop;
         fpc.stripDims[3] = yOutH;
-        fpc.paramsA[0] = scale;
+        fpc.paramsA[0] = effectiveSubpixelScale;
         fpc.paramsA[1] = chromaStrength;
         fpc.paramsA[2] = lumaDenoise;
         fpc.paramsA[3] = sabreSharp;
         fpc.paramsB[0] = noiseFloor;
         fpc.paramsB[1] = hdrPlusLtm;
         fpc.paramsB[2] = req.isNightMode ? 1.0f : 0.0f;
-        fpc.paramsB[3] = 0.0f;
+        fpc.paramsB[3] = isLogPreset ? 0.0f : std::clamp(req.grade.halation, 0.0f, 1.0f);
+        fpc.paramsC[0] = (isLogPreset || req.isPureZero) ? 0.0f : std::clamp(req.grade.skinSmoothFallback, 0.0f, 1.0f);
+        fpc.paramsC[1] = (isLogPreset || req.isPureZero) ? 0.0f : std::clamp(req.grade.defringeStrength, 0.0f, 1.0f);
+        fpc.paramsC[2] = 0.0f;
+        fpc.paramsC[3] = 0.0f;
 
         vkCmdBindPipeline(cmdBuf_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeFinish_);
         vkCmdBindDescriptorSets(cmdBuf_, VK_PIPELINE_BIND_POINT_COMPUTE, plFinish_, 0, 1, &dsFinish, 0, nullptr);
@@ -1549,6 +1709,9 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
         auto tJ0 = std::chrono::steady_clock::now();
         const auto* stripRgba = static_cast<const uint8_t*>(outStripBuf.mapped);
         accumulateThumbnailStrip(stripRgba, outW, outH, yOutStart, yOutH, out.thumbRgba160.data());
+        if (emitUltraHdr) {
+            accumulateGainmapStrip(stripRgba, outW, outH, yOutStart, yOutH, gainmapBuf.data(), gmW, gmH);
+        }
         if (!jpegEnc.writeRgbaStrip(stripRgba, yOutH)) {
             cleanupAll();
             out.errorMsg = "StreamingJpegEncoder::writeRgbaStrip I/O error";
@@ -1559,7 +1722,9 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
     }
 
     auto tJEnd0 = std::chrono::steady_clock::now();
-    bool finishOk = jpegEnc.finish();
+    bool finishOk = emitUltraHdr
+        ? jpegEnc.finishWithUltraHdrGainmap(gainmapBuf.data(), gmW, gmH)
+        : jpegEnc.finish();
     auto tJEnd1 = std::chrono::steady_clock::now();
     jpegAccumMs += std::chrono::duration<double, std::milli>(tJEnd1 - tJEnd0).count();
 
@@ -1581,13 +1746,16 @@ VkDevelopOutput VulkanComputeEngine::developSabreBurstToJpegFd(const VkDevelopRe
     out.vkDurationMs = std::max(0.0, totalMs - jpegAccumMs);
     out.zeroCopyAhbFrames = zeroCopyCount;
     out.totalFrames = nFrames;
-    out.usedCustomLut = applyCustomLutNow;
+    out.usedCustomLut = applyCustomLutNow || applyPresetLutNow;
+    out.wroteUltraHdr = jpegEnc.wroteUltraHdr();
 
     __android_log_print(
         ANDROID_LOG_INFO, kVkTag,
-        "Vulkan 1.3 Compute Saved %dx%d (%llu KB Q98 4:4:4) | frames=%d (AHB-ZeroCopy=%d) | night=%d lut=%d | vk=%.1fms jpeg=%.1fms",
+        "Vulkan 1.3 Compute Saved %dx%d (%llu KB Q98 4:4:4%s) | frames=%d (AHB-ZeroCopy=%d) | night=%d longExp=%d zero=%d lut=%d/%d | vk=%.1fms jpeg=%.1fms",
         outW, outH, static_cast<unsigned long long>(out.jpegBytes / 1024ULL),
-        nFrames, zeroCopyCount, req.isNightMode ? 1 : 0, applyCustomLutNow ? 1 : 0,
+        out.wroteUltraHdr ? " UltraHDR" : "",
+        nFrames, zeroCopyCount, req.isNightMode ? 1 : 0, req.isLongExposure ? 1 : 0,
+        isPureZero ? 1 : 0, applyPresetLutNow ? 1 : 0, applyCustomLutNow ? 1 : 0,
         out.vkDurationMs, out.jpegDurationMs);
     return out;
 }

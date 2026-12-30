@@ -1,5 +1,6 @@
 #pragma once
 
+#include "jpeg_encoder.h"
 #include "neon_align.h"
 
 #include <android/hardware_buffer.h>
@@ -26,7 +27,7 @@ struct VkRawFrameInput {
 
 struct VkGradeParams {
     int presetId = 0;
-    float presetIntensity = 0.85f;
+    float presetIntensity = 0.90f;
     int skinGuard = 0;
     float denoise = 0.15f;
     float sharpness = 0.0f;
@@ -42,6 +43,18 @@ struct VkGradeParams {
     float timeSeed = 1.0f;
     bool applyCustomLut = false;
     float lutIntensity = 0.0f;
+    // Phase 5B: 2D Photographic Styles, Optical Halation, Preset 33^3 LUT & Optical Acutance Scale
+    float styleTone = 0.0f;
+    float styleColor = 0.0f;
+    float halation = 0.0f;
+    float opticalSharpnessScale = 1.0f;
+    bool applyPresetLut = false;
+    // Phase 5C: Lightweight edge-preserving bilateral skin-smooth fallback (strictly 0.0f by default!)
+    float skinSmoothFallback = 0.0f;
+    // Stabilization Audit: explicit 4-tier HDR LTM strength, EV/Manual exposure bias, and lateral-CA defringe
+    float hdrLtmStrength = 0.72f;
+    float evBiasGainMul = 1.0f;      // < 0.0f sentinel = Manual ISO/Shutter (bypass auto-exposure fight)
+    float defringeStrength = 0.55f;
 };
 
 struct VkDevelopRequest {
@@ -61,12 +74,18 @@ struct VkDevelopRequest {
     int iso = 200;
     bool hdrPlusEnhanced = true;
     bool isNightMode = false;
+    bool isLongExposure = false;
+    bool isPureZero = false;
+    bool ultraHdrEnabled = true;
     int sensorRotation = 90;
     bool mirrorX = false;
     float zoomRatio = 1.0f;
     float upscaleFactor = 2.0f;
     int jpegQuality = 98;
     int outFd = -1;
+
+    bool hasExif = false;
+    JpegExifInfo exif;
 
     VkGradeParams grade;
     std::vector<VkRawFrameInput> frames;
@@ -82,6 +101,7 @@ struct VkDevelopOutput {
     int zeroCopyAhbFrames = 0;
     int totalFrames = 0;
     bool usedCustomLut = false;
+    bool wroteUltraHdr = false;
     std::vector<uint8_t> thumbRgba160; // 160 * 160 * 4 bytes
     std::string errorMsg;
 };
@@ -95,15 +115,22 @@ public:
     std::string deviceSummary();
 
     /**
-     * Uploads or clears a persistent 3D .cube LUT (17/33/65-cube packed RGB8) as a hardware-filtered
-     * VK_IMAGE_TYPE_3D (VK_FORMAT_R8G8B8A8_UNORM) texture on Mali-G720 for 03_hdr_resolve_grade.comp.
+     * Uploads or clears a persistent user custom 3D .cube LUT (binding 5) on Mali-G720.
      */
     void setCustomLut3D(int size, const uint8_t* rgbBytes, size_t rgbByteCount);
     bool hasCustomLut();
 
     /**
+     * Uploads or clears a built-in baked 33x33x33 camera/film preset 3D .cube LUT (binding 6)
+     * for Leica Authentic/Vibrant/BW/HC, ZEL, iPhone Pro, Sony S-Cinetone, Kodak Portra, Fuji Chrome.
+     */
+    void setPresetLut3D(int size, const uint8_t* rgbBytes, size_t rgbByteCount);
+    bool hasPresetLut();
+
+    /**
      * Develops a multi-frame RAW16 burst entirely on Vulkan 1.3 Compute (importing AHardwareBuffers
-     * zero-copy as VK_FORMAT_R16_UINT VkImages) and streams Q98 4:4:4 JPEG directly to `req.outFd`.
+     * zero-copy as VK_FORMAT_R16_UINT VkImages) and streams Q98 4:4:4 JPEG (optional Ultra HDR Gain Map)
+     * directly to `req.outFd`.
      */
     VkDevelopOutput developSabreBurstToJpegFd(const VkDevelopRequest& req);
 
@@ -154,7 +181,12 @@ private:
         bool& usedZeroCopyAhb);
 
     bool uploadLscImage(int cols, int rows, const float* rgba, ImageAlloc& outImg);
+    bool syncLutSlotUnlocked(
+        ImageAlloc& gpuImg, int& gpuSize,
+        int pendingSize, const std::vector<uint8_t>& pendingRgba,
+        bool hasPending, bool& dirtyFlag);
     bool syncCustomLut3DUnlocked();
+    bool syncPresetLut3DUnlocked();
 
     bool beginCmd();
     bool submitAndWait();
@@ -180,6 +212,9 @@ private:
     VkPhysicalDeviceMemoryProperties memProps_ {};
     VkDevice device_ = VK_NULL_HANDLE;
     uint32_t computeQueueFamily_ = 0;
+    uint32_t computeQueueIndex_ = 0;
+    uint32_t computeQueueCount_ = 1;
+    bool usingLowGlobalPriority_ = false;
     VkQueue computeQueue_ = VK_NULL_HANDLE;
     VkCommandPool cmdPool_ = VK_NULL_HANDLE;
     VkCommandBuffer cmdBuf_ = VK_NULL_HANDLE;
@@ -198,6 +233,13 @@ private:
     std::vector<uint8_t> pendingLutRgba_;
     bool lutDirty_ = true;
     bool hasCustomLut_ = false;
+
+    ImageAlloc presetLut3DImg_;
+    int presetLut3DGpuSize_ = 0;
+    int pendingPresetLutSize_ = 0;
+    std::vector<uint8_t> pendingPresetLutRgba_;
+    bool presetLutDirty_ = true;
+    bool hasPresetLut_ = false;
 
     VkDescriptorSetLayout dslDemosaic_ = VK_NULL_HANDLE;
     VkPipelineLayout plDemosaic_ = VK_NULL_HANDLE;

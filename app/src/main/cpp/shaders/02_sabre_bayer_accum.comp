@@ -200,13 +200,23 @@ void main() {
     vec3 curPatch = isoSum / max(isoW, vec3(0.0001));
     float wFrame = 0.0;
 
-    if (passMode == 2) {
-        // Shasta -1.85 EV dark highlight recovery frame
+    if (passMode == 4) {
+        // Phase 5B Computational Long Exposure: clean full-res equal-weight temporal accumulation
+        // without ghost rejection so moving water, clouds & light trails turn silky-smooth!
+        wFrame = 1.0;
+    } else if (passMode == 2) {
+        // Shasta underexposed (-1.6 to -2.3 EV) dark highlight recovery frame:
+        // Detect BOTH raw sensor-channel saturation (pre-AWB clip where R/G/B hits 0.66..0.94 of full well!)
+        // AND white-balanced peak > 0.85 so bright skies, lamps & sunlit clouds genuinely recover detail!
+        float refRawSat = max(
+            refRgb.r / max(ubo.awbAndWhite.x, 1.0),
+            max(refRgb.g, refRgb.b / max(ubo.awbAndWhite.z, 1.0))
+        );
         float refPeak = max(refRgb.r, max(refRgb.g, refRgb.b));
         float shastaPeak = max(curPatch.r, max(curPatch.g, curPatch.b));
-        float hiMask = smoothstep(1.05, 1.55, refPeak);
-        float alignOk = smoothstep(refPeak * 0.65, refPeak * 0.90, shastaPeak);
-        wFrame = hiMask * alignOk * 4.5;
+        float hiMask = max(smoothstep(0.66, 0.94, refRawSat), smoothstep(0.85, 1.32, refPeak));
+        float alignOk = smoothstep(refPeak * 0.55, refPeak * 0.88, shastaPeak);
+        wFrame = hiMask * alignOk * 5.2;
     } else {
         // Google HDR+ (Hasinoff SIGGRAPH 2016) Green-Only Wiener Shrink Weighting:
         // Uses ONLY the 2x-denser, unamplified Green channel (zero 2x AWB R/B noise bias!).

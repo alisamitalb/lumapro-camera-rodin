@@ -9,6 +9,8 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraExtensionCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.DynamicRangeProfiles
 import android.media.MediaRecorder
 import android.os.Build
@@ -92,6 +94,11 @@ data class CameraHalCapabilities(
     val reprocessPairs: Map<String, List<String>>,
     val oisModes: List<String>,
     val oisDataModes: List<String>,
+    val dynamicRangeProfiles: List<String> = emptyList(),
+    val highSpeedVideoSpecs: List<String> = emptyList(),
+    val faceDetectModes: List<String> = emptyList(),
+    val antibandingModes: List<String> = emptyList(),
+    val vendorCharacteristicsValues: Map<String, String> = emptyMap(),
     val extensions: List<ExtensionProbeResult>,
     val extensionProbeNote: String,
     val vendorTags: VendorTagInventory,
@@ -117,6 +124,8 @@ data class DeviceHalReport(
     val sdkInt: Int,
     val activeStillBackend: String,
     val vulkan: VulkanSystemCapabilities,
+    val concurrentCameraSets: List<List<String>> = emptyList(),
+    val liveResultTagSnapshot: Map<String, String> = emptyMap(),
     val cameras: List<CameraHalCapabilities>,
 ) {
     val primaryCamera: CameraHalCapabilities?
@@ -294,6 +303,27 @@ object SensorInspector {
                     ?.map { if (it == CameraMetadata.STATISTICS_OIS_DATA_MODE_ON) "OIS_DATA_ON" else "OIS_DATA_OFF" }
                     .orEmpty()
 
+                val dynProfiles = probeDynamicRangeProfiles(chars)
+                val highSpeedSpecs = probeHighSpeedVideoSpecs(map)
+                val faceModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
+                    ?.map {
+                        when (it) {
+                            CameraMetadata.STATISTICS_FACE_DETECT_MODE_FULL -> "FULL"
+                            CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE -> "SIMPLE"
+                            else -> "OFF"
+                        }
+                    }.orEmpty()
+                val abModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)
+                    ?.map {
+                        when (it) {
+                            CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_50HZ -> "50HZ"
+                            CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_60HZ -> "60HZ"
+                            CameraMetadata.CONTROL_AE_ANTIBANDING_MODE_AUTO -> "AUTO"
+                            else -> "OFF"
+                        }
+                    }.orEmpty()
+                val vendorCharVals = probeVendorCharacteristicsValues(chars)
+
                 val (extensions, extNote) = probeExtensions(manager, id)
                 val vendorTags = probeVendorTags(chars)
 
@@ -354,6 +384,11 @@ object SensorInspector {
                         reprocessPairs = reprocessPairs,
                         oisModes = oisModes,
                         oisDataModes = oisDataModes,
+                        dynamicRangeProfiles = dynProfiles,
+                        highSpeedVideoSpecs = highSpeedSpecs,
+                        faceDetectModes = faceModes,
+                        antibandingModes = abModes,
+                        vendorCharacteristicsValues = vendorCharVals,
                         extensions = extensions,
                         extensionProbeNote = extNote,
                         vendorTags = vendorTags,
@@ -361,6 +396,14 @@ object SensorInspector {
                 )
             } catch (_: Throwable) {}
         }
+
+        val concurrentSets = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                manager.concurrentCameraIds.map { set -> set.sorted() }
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        } else emptyList()
 
         return DeviceHalReport(
             manufacturer = Build.MANUFACTURER,
@@ -370,8 +413,239 @@ object SensorInspector {
             sdkInt = Build.VERSION.SDK_INT,
             activeStillBackend = VulkanComputeStillPipeline().activePipelineLabel(),
             vulkan = vulkanCaps,
+            concurrentCameraSets = concurrentSets,
+            liveResultTagSnapshot = liveResultTagSnapshot,
             cameras = cameraCaps,
         )
+    }
+
+    @Volatile
+    var liveResultTagSnapshot: Map<String, String> = emptyMap()
+        private set
+
+    private val liveProbeTargetKeys = setOf(
+        // Histogram & Video Log
+        "xiaomi.histogram.stats.rgb",
+        "xiaomi.histogram.stats",
+        "xiaomi.histogram.stats.g",
+        "xiaomi.pro.video.histogram.stats.enabled",
+        "xiaomi.pro.video.log.enabled",
+        // AI Scene Detection (Xiaomi ASD, MISD & MediaTek ASD) + Lens Smudge ADD
+        "xiaomi.ai.asd.enabled",
+        "xiaomi.ai.asd.sceneDetected",
+        "xiaomi.ai.asd.sceneApplied",
+        "xiaomi.ai.asd.availableSceneMode",
+        "xiaomi.ai.asd.algoSceneDetectedMoon",
+        "xiaomi.ai.asd.algoSceneDetectedDocument",
+        "xiaomi.ai.asd.algoSceneDetectedIndoor",
+        "xiaomi.ai.asd.algoSceneDetectedFireworks",
+        "xiaomi.ai.misd.NonSemanticScene",
+        "xiaomi.ai.misd.StateScene",
+        "xiaomi.ai.misd.superNightCaptureMode",
+        "xiaomi.ai.misd.ultraWideRecommended",
+        "xiaomi.ai.add.enabled",
+        "xiaomi.ai.add.lensDirtyDetected",
+        "com.mediatek.facefeature.asdmode",
+        "com.mediatek.facefeature.asdresult",
+        // SuperNight & HDR
+        "xiaomi.supernight.enabled",
+        "xiaomi.supernight.checker",
+        "xiaomi.supernight.luxindex",
+        "xiaomi.supernight.evindexreal",
+        "xiaomi.mivi.supernight.mode",
+        "com.mediatek.hdrfeature.hdrDetectionResult",
+        // Phase 5C: APU TrackingAF, Object Tracking & Eye Tracking
+        "com.mediatek.trackingaffeature.trackingafMode",
+        "com.mediatek.trackingaffeature.trackingafTarget",
+        "com.mediatek.trackingaffeature.trackingafNoObject",
+        "com.xiaomi.objectTrackingConfig.FeatureEnable",
+        "com.xiaomi.objectTrackingConfig.Enable",
+        "com.xiaomi.objectTrackingConfig.eyeEnable",
+        "com.xiaomi.objectTrackingResults.ResultROI",
+        "com.xiaomi.objectTrackingResults.TrackerClass",
+        "com.xiaomi.objectTrackingResults.TrackerMode",
+        "com.xiaomi.objectEyeResults.EyePosition",
+        "com.xiaomi.cinematicIntellFocus.Results",
+        "com.xiaomi.cinematicIntellFocus.Results4AF",
+        // Phase 5C: Portrait, VSDOF, MiBokeh, Relighting & Video Bokeh
+        "com.mediatek.multicamfeature.multiCamFeatureMode",
+        "com.mediatek.stereofeature.resultdoflevel",
+        "com.mediatek.stereofeature.stereowarning",
+        "com.mediatek.vsdoffeature.vsdofFeatureWarning",
+        "com.xiaomi.algo.mibokehEnable",
+        "com.xiaomi.algo.bokeh.fNumberApplied",
+        "xiaomi.bokeh.MDMode",
+        "xiaomi.portrait.lighting",
+        "xiaomi.ai.segment.enabled",
+        "com.xiaomi.algo.videoBokehRearEnabled",
+        "com.xiaomi.algo.videoBokehFrontEnabled",
+        "com.xiaomi.capabilities.mfnr_bokeh_supported",
+        "com.xiaomi.camera.supportedfeatures.bokehRelightModes",
+        // Phase 5C: Native Beauty / Skin Smooth
+        "xiaomi.beauty.skinSmoothRatio",
+        "com.xiaomi.algo.beautySkinSmoothRatio",
+        "xiaomi.beauty.beautyMode",
+        "xiaomi.beauty.beautyLevelApplied",
+        "xiaomi.beauty.Spotless",
+        "xiaomi.protraitrepair.enabled",
+        // Phase 5C: Native ISP Super-Res / AIUR / Video AINR / UW LDC / SDK flags
+        "xiaomi.superResolution.enabled",
+        "xiaomi.hdr.sr.enabled",
+        "xiaomi.quad.raw.sr.enabled",
+        "xiaomi.aiur.enabled",
+        "com.xiaomi.camera.supportedfeatures.AIEnhancementVersion",
+        "com.mediatek.videoainrfeature.videoAinrModes",
+        "xiaomi.distortion.ultraWideDistortionLevel",
+        "com.xiaomi.camera.sdk.enabled",
+        "com.xiaomi.mivi2.miui3rd",
+        // Thermal / Tripod / Face / Flicker / JPEGR
+        "xiaomi.thermal.IsOnTripod",
+        "xiaomi.thermal.thermalLevel",
+        "xiaomi.ai.misd.zslMcBandingType",
+        "xiaomi.ae.average.face.luma",
+        "com.xiaomi.sessionparams.jpegrEnable",
+        "com.xiaomi.camera.sdk.thirdJpegrEnabled",
+        "com.xiaomi.sessionparams.stylizationType",
+        "xiaomi.statistics.faceRectangles",
+    )
+
+    fun recordLiveCaptureResultProbe(cameraId: String, result: TotalCaptureResult, modeLabel: String = "PHOTO") {
+        try {
+            val snap = LinkedHashMap<String, String>()
+            snap["_cameraId"] = cameraId
+            snap["_mode"] = modeLabel
+            val flicker = result.get(CaptureResult.STATISTICS_SCENE_FLICKER)
+            snap["android.statistics.sceneFlicker"] = when (flicker) {
+                CaptureResult.STATISTICS_SCENE_FLICKER_50HZ -> "50HZ"
+                CaptureResult.STATISTICS_SCENE_FLICKER_60HZ -> "60HZ"
+                CaptureResult.STATISTICS_SCENE_FLICKER_NONE -> "NONE"
+                else -> "null"
+            }
+            val faces = result.get(CaptureResult.STATISTICS_FACES)
+            snap["android.statistics.faces"] = "count=${faces?.size ?: 0}"
+
+            for (key in result.keys) {
+                val name = key.name
+                if (name in liveProbeTargetKeys) {
+                    val v = try { result.get(key) } catch (_: Throwable) { null }
+                    snap[name] = formatMetadataValue(v)
+                }
+            }
+            liveResultTagSnapshot = snap
+        } catch (_: Throwable) {}
+    }
+
+    fun buildCompactLiveProbeSummary(): String {
+        val snap = liveResultTagSnapshot
+        if (snap.isEmpty()) return "Live probe pending..."
+        fun badge(shortName: String, vararg keys: String): String {
+            val hit = keys.firstNotNullOfOrNull { k -> snap[k]?.takeIf { it != "null" } }
+            return if (hit != null) "$shortName=OK($hit)" else "$shortName=null"
+        }
+        return listOf(
+            badge("ASD", "xiaomi.ai.asd.sceneDetected", "com.mediatek.facefeature.asdresult"),
+            badge("Dirty", "xiaomi.ai.add.lensDirtyDetected"),
+            badge("TrackAF", "com.mediatek.trackingaffeature.trackingafTarget", "com.xiaomi.objectTrackingResults.ResultROI"),
+            badge("Eye", "com.xiaomi.objectEyeResults.EyePosition"),
+            badge("Beauty", "xiaomi.beauty.skinSmoothRatio", "com.xiaomi.algo.beautySkinSmoothRatio"),
+            badge("VSDOF", "com.mediatek.stereofeature.resultdoflevel", "com.mediatek.vsdoffeature.vsdofFeatureWarning"),
+            badge("AINR", "com.mediatek.videoainrfeature.videoAinrModes"),
+            badge("HistRGB", "xiaomi.histogram.stats.rgb"),
+        ).joinToString(" · ")
+    }
+
+    fun supportsExtension(context: Context, cameraId: String, extensionMode: Int): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
+        return try {
+            val mgr = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            mgr.getCameraExtensionCharacteristics(cameraId).supportedExtensions.contains(extensionMode)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun findVsdofStereoCameraId(context: Context): String? {
+        return try {
+            val mgr = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            for (id in mgr.cameraIdList) {
+                val chars = mgr.getCameraCharacteristics(id)
+                val hasVsdof = chars.keys.any { it.name.contains("vsdoffeature", ignoreCase = true) } ||
+                    chars.availableCaptureRequestKeys.any { it.name.contains("vsdoffeature", ignoreCase = true) }
+                if (hasVsdof) return id
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun probeDynamicRangeProfiles(chars: CameraCharacteristics): List<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return emptyList()
+        val profiles = try {
+            chars.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)?.supportedProfiles.orEmpty()
+        } catch (_: Throwable) {
+            emptySet()
+        }
+        return profiles.map { p ->
+            when (p) {
+                DynamicRangeProfiles.STANDARD -> "STANDARD"
+                DynamicRangeProfiles.HLG10 -> "HLG10"
+                DynamicRangeProfiles.HDR10 -> "HDR10"
+                DynamicRangeProfiles.HDR10_PLUS -> "HDR10_PLUS"
+                DynamicRangeProfiles.DOLBY_VISION_10B_HDR_REF -> "DV_10B_REF"
+                DynamicRangeProfiles.DOLBY_VISION_10B_HDR_REF_PO -> "DV_10B_REF_PO"
+                DynamicRangeProfiles.DOLBY_VISION_10B_HDR_OEM -> "DV_10B_OEM"
+                DynamicRangeProfiles.DOLBY_VISION_10B_HDR_OEM_PO -> "DV_10B_OEM_PO"
+                DynamicRangeProfiles.DOLBY_VISION_8B_HDR_REF -> "DV_8B_REF"
+                DynamicRangeProfiles.DOLBY_VISION_8B_HDR_REF_PO -> "DV_8B_REF_PO"
+                DynamicRangeProfiles.DOLBY_VISION_8B_HDR_OEM -> "DV_8B_OEM"
+                DynamicRangeProfiles.DOLBY_VISION_8B_HDR_OEM_PO -> "DV_8B_OEM_PO"
+                else -> "PROFILE_0x${p.toString(16)}"
+            }
+        }.sorted()
+    }
+
+    private fun probeHighSpeedVideoSpecs(map: android.hardware.camera2.params.StreamConfigurationMap?): List<String> {
+        if (map == null) return emptyList()
+        return try {
+            map.highSpeedVideoSizes
+                ?.sortedByDescending { it.width.toLong() * it.height }
+                ?.map { sz ->
+                    val ranges = try {
+                        map.getHighSpeedVideoFpsRangesFor(sz)?.joinToString(",") { "${it.lower}-${it.upper}fps" } ?: ""
+                    } catch (_: Throwable) { "" }
+                    "${sz.width}x${sz.height}@[$ranges]"
+                }.orEmpty()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun probeVendorCharacteristicsValues(chars: CameraCharacteristics): Map<String, String> {
+        val out = LinkedHashMap<String, String>()
+        val regex = Regex("vsdof|doflevel|bokehRelight|videolog|hdr10p|videoAinr|jpegr|livephoto|stylization|dualcal|histogram|supernight|hfps|smvr", RegexOption.IGNORE_CASE)
+        try {
+            for (k in chars.keys) {
+                val name = k.name
+                if (!name.startsWith("android.") && regex.containsMatchIn(name)) {
+                    val v = try { chars.get(k) } catch (_: Throwable) { null }
+                    out[name] = formatMetadataValue(v)
+                }
+            }
+        } catch (_: Throwable) {}
+        return out
+    }
+
+    private fun formatMetadataValue(v: Any?): String {
+        if (v == null) return "null"
+        return when (v) {
+            is ByteArray -> "byte[${v.size}]: ${v.take(12).joinToString(",")}" + if (v.size > 12) ",..." else ""
+            is IntArray -> "int[${v.size}]: ${v.take(12).joinToString(",")}" + if (v.size > 12) ",..." else ""
+            is FloatArray -> "float[${v.size}]: ${v.take(8).joinToString(",") { "%.3f".format(it) }}" + if (v.size > 8) ",..." else ""
+            is LongArray -> "long[${v.size}]: ${v.take(8).joinToString(",")}" + if (v.size > 8) ",..." else ""
+            is Array<*> -> "arr[${v.size}]: ${v.take(6).joinToString(",")}" + if (v.size > 6) ",..." else ""
+            else -> v.toString().take(120)
+        }
     }
 
     fun buildHalReport(context: Context): String {
@@ -381,7 +655,7 @@ object SensorInspector {
 
     fun formatHalReportText(report: DeviceHalReport): String = buildString {
         appendLine("=====================================================================")
-        appendLine("LumaPro Phase 4 — Camera2 HAL, NDK AHB Ring & Vulkan 1.3 Compute")
+        appendLine("LumaPro Phase 5A — Camera2 HAL, Live Vendor Tags & Dual-Queue Vulkan")
         appendLine("=====================================================================")
         appendLine("Device       : ${report.manufacturer} ${report.model} (${report.device})")
         appendLine("Android      : ${report.androidRelease} (API ${report.sdkInt})")
@@ -397,6 +671,19 @@ object SensorInspector {
                 "computeLevel=${report.vulkan.vulkanComputeLevel}, deqp=0x${report.vulkan.vulkanDeqpLevel.toString(16)}"
         )
         append(NativeRawPipeline.probeVulkanFullReport())
+        appendLine(
+            "ConcurrentIDs: ${
+                if (report.concurrentCameraSets.isEmpty()) "(none)"
+                else report.concurrentCameraSets.joinToString(" | ") { "[${it.joinToString("+")}]" }
+            }"
+        )
+        if (report.liveResultTagSnapshot.isNotEmpty()) {
+            appendLine("--- Live TotalCaptureResult Vendor-Tag Readback (Phase 5C Probe) ---")
+            report.liveResultTagSnapshot.forEach { (k, v) ->
+                appendLine("  LIVE $k = $v")
+            }
+        }
+        append(RodinNativeFeatureRegistry.buildReportSection())
         appendLine("Summary      : ${report.compactBadgeSummary()}")
         appendLine()
 
@@ -428,6 +715,15 @@ object SensorInspector {
                 appendLine("  PhysicalIDs  : ${c.physicalCameraIds.joinToString(", ").ifBlank { "(none)" }}")
             }
             appendLine("  OIS          : modes=${c.oisModes}, dataModes=${c.oisDataModes}")
+            appendLine("  10-Bit HDR   : profiles=${c.dynamicRangeProfiles.ifEmpty { listOf("STANDARD_ONLY") }}")
+            appendLine("  HighSpeedVid : ${c.highSpeedVideoSpecs.ifEmpty { listOf("(none)") }.joinToString(" | ")}")
+            appendLine("  Face/Band    : faceModes=${c.faceDetectModes}, antibanding=${c.antibandingModes}")
+            if (c.vendorCharacteristicsValues.isNotEmpty()) {
+                appendLine("  Vendor Chars Live Values (${c.vendorCharacteristicsValues.size}):")
+                c.vendorCharacteristicsValues.forEach { (k, v) ->
+                    appendLine("    C $k = $v")
+                }
+            }
 
             fun appendRawSpec(spec: FormatStreamSpec) {
                 if (spec.sizes.isEmpty()) {
@@ -468,7 +764,7 @@ object SensorInspector {
                     "Req=${vt.requestKeys.size}, Res=${vt.resultKeys.size}, Sess=${vt.sessionKeys.size}, " +
                     "Phys=${vt.physicalRequestKeys.size}, Chars=${vt.characteristicsKeys.size}"
             )
-            val interestingRegex = Regex("zsl|mfnr|remosaic|hdr|raw|shdr|ais|nr|ois|eis|opmode|supernight|isp|bayer|gain|sat|sharp|lut", RegexOption.IGNORE_CASE)
+            val interestingRegex = Regex("zsl|mfnr|remosaic|hdr|raw|shdr|ais|nr|ois|eis|opmode|supernight|isp|bayer|gain|sat|sharp|lut|vsdof|jpegr|log|histogram|tripod", RegexOption.IGNORE_CASE)
             val highlighted = vt.allUniqueVendorKeys.filter { interestingRegex.containsMatchIn(it) }
             if (highlighted.isNotEmpty()) {
                 appendLine("  High-Value Vendor Keys (${highlighted.size}):")
@@ -504,6 +800,10 @@ object SensorInspector {
         root.put("vulkanEngineSummary", NativeRawPipeline.getVulkanEngineSummary())
         root.put("nativeVulkanSummary", NativeRawPipeline.probeVulkanSummary())
         root.put("nativeVulkanReport", NativeRawPipeline.probeVulkanFullReport())
+        root.put("concurrentCameraSets", JSONArray(report.concurrentCameraSets.map { JSONArray(it) }))
+        val liveObj = JSONObject()
+        report.liveResultTagSnapshot.forEach { (k, v) -> liveObj.put(k, v) }
+        root.put("liveResultTagSnapshot", liveObj)
 
         val vk = JSONObject().apply {
             put("hasVulkanLevel", report.vulkan.hasVulkanLevel)
@@ -559,6 +859,13 @@ object SensorInspector {
             obj.put("reprocessPairs", reprocObj)
             obj.put("oisModes", JSONArray(c.oisModes))
             obj.put("oisDataModes", JSONArray(c.oisDataModes))
+            obj.put("dynamicRangeProfiles", JSONArray(c.dynamicRangeProfiles))
+            obj.put("highSpeedVideoSpecs", JSONArray(c.highSpeedVideoSpecs))
+            obj.put("faceDetectModes", JSONArray(c.faceDetectModes))
+            obj.put("antibandingModes", JSONArray(c.antibandingModes))
+            val vcObj = JSONObject()
+            c.vendorCharacteristicsValues.forEach { (k, v) -> vcObj.put(k, v) }
+            obj.put("vendorCharacteristicsValues", vcObj)
 
             val extsArr = JSONArray()
             c.extensions.forEach { e ->

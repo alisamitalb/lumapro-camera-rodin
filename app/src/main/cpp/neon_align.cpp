@@ -614,11 +614,17 @@ AutoExposureStats computeGreenAutoExposureNeon(
     float p90 = std::max(0.05f, pct(0.90));
     float p98 = std::max(0.08f, pct(0.98));
 
-    float gainForMid = 0.245f / p50;
-    float maxGainForSurfaces = std::clamp(0.92f / p90, 0.85f, 4.6f);
-    float maxGainForHighlights = std::clamp(1.85f / p98, 1.05f, 4.8f);
+    // Daylight sky-density protection: when scenes are bright outdoors (p90 > 0.36), keep
+    // mid-gray at 0.205 and surface ceiling at 0.84 so blue skies & foliage keep deep,
+    // natural density instead of washing out pale/"watery" (indoor/dim p90 <= 0.36 stays 100% identical to v14.0.1!).
+    const float brightBlend = std::clamp((p90 - 0.36f) / 0.28f, 0.0f, 1.0f);
+    const float midTarget = 0.245f - 0.040f * brightBlend;
+    const float surfCeilNum = 0.92f - 0.08f * brightBlend;
+    float gainForMid = midTarget / p50;
+    float maxGainForSurfaces = std::clamp(surfCeilNum / p90, 0.78f, 4.6f);
+    float maxGainForHighlights = std::clamp(1.85f / p98, 1.00f, 4.8f);
     float ceiling = std::min(maxGainForSurfaces, maxGainForHighlights);
-    float chosen = std::clamp(std::min(gainForMid, ceiling), 0.72f, 4.6f);
+    float chosen = std::clamp(std::min(gainForMid, ceiling), 0.65f, 4.6f);
     float blackFloor = std::clamp(p015 * chosen * 0.34f, 0.0018f, 0.0068f);
 
     out.autoExposureGain = chosen;

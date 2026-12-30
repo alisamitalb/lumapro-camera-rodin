@@ -279,6 +279,10 @@ inline void StreamingJpegEncoder::emitWord(uint16_t w) {
     emitByte(static_cast<uint8_t>(w & 0xFF));
 }
 
+inline void StreamingJpegEncoder::emitBytes(const uint8_t* data, size_t len) {
+    for (size_t i = 0; i < len; ++i) emitByte(data[i]);
+}
+
 inline void StreamingJpegEncoder::emitBits(uint32_t code, int numBits) {
     if (numBits <= 0 || numBits > 24) return;
     uint64_t mask = (1ULL << numBits) - 1ULL;
@@ -299,7 +303,227 @@ void StreamingJpegEncoder::flushBits() {
     bitCount_ = 0;
 }
 
-void StreamingJpegEncoder::writeHeaders() {
+namespace {
+
+inline void putLe16(std::vector<uint8_t>& buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+}
+
+inline void putLe32(std::vector<uint8_t>& buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+}
+
+inline void putBe16(std::vector<uint8_t>& buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    buf.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+inline void putBe32(std::vector<uint8_t>& buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+    buf.push_back(static_cast<uint8_t>(v & 0xFF));
+}
+
+inline void patchBe32(uint8_t* dst, uint32_t v) {
+    dst[0] = static_cast<uint8_t>((v >> 24) & 0xFF);
+    dst[1] = static_cast<uint8_t>((v >> 16) & 0xFF);
+    dst[2] = static_cast<uint8_t>((v >> 8) & 0xFF);
+    dst[3] = static_cast<uint8_t>(v & 0xFF);
+}
+
+bool pwriteAll(int fd, off_t offset, const uint8_t* data, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = ::pwrite(fd, data + done, len - done, offset + static_cast<off_t>(done));
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool writeAll(int fd, const uint8_t* data, size_t len) {
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = ::write(fd, data + done, len - done);
+        if (n <= 0) return false;
+        done += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+} // namespace
+
+void StreamingJpegEncoder::writeExifApp1(const JpegExifInfo& exif) {
+    // Compact Little-Endian TIFF Exif APP1 written inline (avoids 150-300ms full-file ExifInterface rewrite
+    // and guarantees appended Ultra HDR Gainmap & MPF markers after EOI are NEVER truncated!)
+    std::vector<uint8_t> tiff;
+    tiff.reserve(512);
+
+    // TIFF Header: "II", 42, offset to IFD0 = 8
+    tiff.push_back('I'); tiff.push_back('I');
+    putLe16(tiff, 42);
+    putLe32(tiff, 8);
+
+    std::string makeStr = exif.make.empty() ? "Xiaomi" : exif.make;
+    std::string modelStr = exif.model.empty() ? "POCO X7 Pro" : exif.model;
+    std::string swStr = exif.software.empty() ? "LumaPro v15.0.0-alpha2" : exif.software;
+    std::string dtStr = (exif.dateTime.size() >= 19) ? exif.dateTime.substr(0, 19) : "2026:12:29 12:00:00";
+
+    // IFD0: 6 entries (Make, Model, Orientation, Software, DateTime, ExifIFDPointer)
+    constexpr uint16_t kIfd0Count = 6;
+    const uint32_t ifd0Offset = 8;
+    const uint32_t ifd0Size = 2 + kIfd0Count * 12 + 4;
+    const uint32_t ifd0DataStart = ifd0Offset + ifd0Size;
+
+    auto padEven = [](size_t n) -> size_t { return (n + 1) & ~static_cast<size_t>(1); };
+    const uint32_t makeOff  = ifd0DataStart;
+    const uint32_t modelOff = makeOff  + static_cast<uint32_t>(padEven(makeStr.size() + 1));
+    const uint32_t swOff    = modelOff + static_cast<uint32_t>(padEven(modelStr.size() + 1));
+    const uint32_t dtOff    = swOff    + static_cast<uint32_t>(padEven(swStr.size() + 1));
+    const uint32_t exifIfdOff = dtOff  + static_cast<uint32_t>(padEven(dtStr.size() + 1));
+
+    // Exif SubIFD: 6 entries (ExposureTime, FNumber, ISOSpeedRatings, DateTimeOriginal, FocalLength, ColorSpace)
+    constexpr uint16_t kExifCount = 6;
+    const uint32_t exifIfdSize = 2 + kExifCount * 12 + 4;
+    const uint32_t expRatOff   = exifIfdOff + exifIfdSize;
+    const uint32_t fnRatOff    = expRatOff + 8;
+    const uint32_t flRatOff    = fnRatOff + 8;
+
+    auto putIfdEntry = [&](uint16_t tag, uint16_t type, uint32_t count, uint32_t valOrOff) {
+        putLe16(tiff, tag);
+        putLe16(tiff, type);
+        putLe32(tiff, count);
+        putLe32(tiff, valOrOff);
+    };
+
+    // Write IFD0
+    putLe16(tiff, kIfd0Count);
+    putIfdEntry(0x010F, 2, static_cast<uint32_t>(makeStr.size() + 1), makeOff);
+    putIfdEntry(0x0110, 2, static_cast<uint32_t>(modelStr.size() + 1), modelOff);
+    putIfdEntry(0x0112, 3, 1, 1); // Orientation = 1 (Normal)
+    putIfdEntry(0x0131, 2, static_cast<uint32_t>(swStr.size() + 1), swOff);
+    putIfdEntry(0x0132, 2, static_cast<uint32_t>(dtStr.size() + 1), dtOff);
+    putIfdEntry(0x8769, 4, 1, exifIfdOff);
+    putLe32(tiff, 0); // next IFD = 0
+
+    auto appendAsciiPadded = [&](const std::string& s) {
+        for (char ch : s) tiff.push_back(static_cast<uint8_t>(ch));
+        tiff.push_back(0);
+        if ((s.size() + 1) & 1) tiff.push_back(0);
+    };
+    appendAsciiPadded(makeStr);
+    appendAsciiPadded(modelStr);
+    appendAsciiPadded(swStr);
+    appendAsciiPadded(dtStr);
+
+    // Write Exif SubIFD
+    putLe16(tiff, kExifCount);
+    putIfdEntry(0x829A, 5, 1, expRatOff); // ExposureTime RATIONAL
+    putIfdEntry(0x829D, 5, 1, fnRatOff);  // FNumber RATIONAL
+    putIfdEntry(0x8827, 3, 1, static_cast<uint32_t>(std::clamp(exif.iso, 1, 65535))); // ISOSpeedRatings
+    putIfdEntry(0x9003, 2, static_cast<uint32_t>(dtStr.size() + 1), dtOff); // DateTimeOriginal
+    putIfdEntry(0x920A, 5, 1, flRatOff);  // FocalLength RATIONAL
+    putIfdEntry(0xA001, 3, 1, 1);         // ColorSpace = sRGB
+    putLe32(tiff, 0);
+
+    // Rationals: ExposureTime (ns / 1e9 -> us / 1e6), FNumber (f * 100 / 100), FocalLength (mm * 100 / 100)
+    uint32_t expUs = static_cast<uint32_t>(std::clamp<int64_t>(exif.exposureNs / 1000LL, 1LL, 30000000LL));
+    putLe32(tiff, expUs);
+    putLe32(tiff, 1000000U);
+
+    uint32_t fnNum = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lrintf(exif.aperture * 100.0f)), 50, 3200));
+    putLe32(tiff, fnNum);
+    putLe32(tiff, 100U);
+
+    uint32_t flNum = static_cast<uint32_t>(std::clamp<int>(static_cast<int>(std::lrintf(exif.focalLengthMm * 100.0f)), 50, 100000));
+    putLe32(tiff, flNum);
+    putLe32(tiff, 100U);
+
+    // Emit APP1 Exif segment
+    const uint16_t segLen = static_cast<uint16_t>(2 + 6 + tiff.size());
+    emitWord(0xFFE1);
+    emitWord(segLen);
+    static constexpr uint8_t kExifHdr[6] = {'E', 'x', 'i', 'f', 0, 0};
+    emitBytes(kExifHdr, 6);
+    emitBytes(tiff.data(), tiff.size());
+}
+
+void StreamingJpegEncoder::writeUltraHdrPrimaryAppMarkers() {
+    // 1. Primary APP1 XMP declaring Google GContainer + hdrgm v1.0 with fixed-width 10-char Item:Length placeholder
+    static const char kXmpHeader[] = "http://ns.adobe.com/xap/1.0/"; // + NUL = 29 bytes
+    const std::string xmpPrefix =
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"LumaPro UltraHDR\">"
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+        "<rdf:Description rdf:about=\"\" "
+        "xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" "
+        "xmlns:Container=\"http://ns.google.com/photos/1.0/container/\" "
+        "xmlns:Item=\"http://ns.google.com/photos/1.0/container/item/\" "
+        "hdrgm:Version=\"1.0\">"
+        "<Container:Directory><rdf:Seq>"
+        "<rdf:li rdf:parseType=\"Resource\"><Container:Item "
+        "Item:Semantic=\"Primary\" Item:Mime=\"image/jpeg\"/></rdf:li>"
+        "<rdf:li rdf:parseType=\"Resource\"><Container:Item "
+        "Item:Semantic=\"GainMap\" Item:Mime=\"image/jpeg\" ";
+    const std::string xmpLenPlaceholder = "Item:Length=\"0\"           "; // 26 bytes fixed width
+    const std::string xmpSuffix =
+        "/></rdf:li></rdf:Seq></Container:Directory>"
+        "</rdf:Description></rdf:RDF></x:xmpmeta>";
+
+    const size_t xmpBodyLen = xmpPrefix.size() + xmpLenPlaceholder.size() + xmpSuffix.size();
+    emitWord(0xFFE1);
+    emitWord(static_cast<uint16_t>(2 + 29 + xmpBodyLen));
+    emitBytes(reinterpret_cast<const uint8_t*>(kXmpHeader), 29);
+    emitBytes(reinterpret_cast<const uint8_t*>(xmpPrefix.data()), xmpPrefix.size());
+    xmpLengthPatchPos_ = currentStreamPos();
+    emitBytes(reinterpret_cast<const uint8_t*>(xmpLenPlaceholder.data()), xmpLenPlaceholder.size());
+    emitBytes(reinterpret_cast<const uint8_t*>(xmpSuffix.data()), xmpSuffix.size());
+
+    // 2. Primary APP2 ISO/TS 21496-1 version marker (4 zero bytes = version 0)
+    static const char kIsoUrn[] = "urn:iso:std:iso:ts:21496:-1"; // + NUL = 28 bytes
+    emitWord(0xFFE2);
+    emitWord(static_cast<uint16_t>(2 + 28 + 4));
+    emitBytes(reinterpret_cast<const uint8_t*>(kIsoUrn), 28);
+    emitWord(0x0000);
+    emitWord(0x0000);
+
+    // 3. Primary APP2 MPF (CIPA DC-007 Multi-Picture Format) directory with 2 images (Primary + GainMap)
+    std::vector<uint8_t> mpf;
+    mpf.reserve(96);
+    // Big-Endian TIFF header: "MM", 0x002A, offset to MP Index IFD = 8
+    mpf.push_back('M'); mpf.push_back('M');
+    putBe16(mpf, 0x002A);
+    putBe32(mpf, 8);
+    // MP Index IFD: 3 entries (MPFVersion=0xB000, NumberOfImages=0xB001, MPEntry=0xB002)
+    putBe16(mpf, 3);
+    // Entry 1: MPFVersion = "0100"
+    putBe16(mpf, 0xB000); putBe16(mpf, 7); putBe32(mpf, 4);
+    mpf.push_back('0'); mpf.push_back('1'); mpf.push_back('0'); mpf.push_back('0');
+    // Entry 2: NumberOfImages = 2
+    putBe16(mpf, 0xB001); putBe16(mpf, 4); putBe32(mpf, 1); putBe32(mpf, 2);
+    // Entry 3: MPEntry (32 bytes starting right after nextIFD = 8 + 2 + 36 + 4 = 50)
+    putBe16(mpf, 0xB002); putBe16(mpf, 7); putBe32(mpf, 32); putBe32(mpf, 50);
+    // Next IFD offset = 0
+    putBe32(mpf, 0);
+    // 2 x 16-byte MP Entries (placeholders patched in finishWithUltraHdrGainmap)
+    const size_t entriesRelOff = mpf.size();
+    for (int i = 0; i < 32; ++i) mpf.push_back(0);
+
+    emitWord(0xFFE2);
+    emitWord(static_cast<uint16_t>(2 + 4 + mpf.size()));
+    static constexpr uint8_t kMpfSig[4] = {'M', 'P', 'F', 0};
+    emitBytes(kMpfSig, 4);
+    mpfTiffStartPos_ = currentStreamPos();
+    mpfEntriesPatchPos_ = mpfTiffStartPos_ + entriesRelOff;
+    emitBytes(mpf.data(), mpf.size());
+    ultraHdrReserved_ = true;
+}
+
+void StreamingJpegEncoder::writeHeaders(const JpegExifInfo* exif, bool enableUltraHdr) {
     // SOI
     emitWord(0xFFD8);
 
@@ -311,6 +535,13 @@ void StreamingJpegEncoder::writeHeaders() {
     emitByte(0);              // no density units
     emitWord(1); emitWord(1); // 1x1 pixel aspect
     emitByte(0); emitByte(0); // no thumbnail
+
+    if (exif != nullptr) {
+        writeExifApp1(*exif);
+    }
+    if (enableUltraHdr) {
+        writeUltraHdrPrimaryAppMarkers();
+    }
 
     // DQT (Y = table 0, C = table 1, emitted in ZigZag order)
     auto emitDqt = [&](uint8_t tableId, const uint8_t* qNat) {
@@ -356,7 +587,14 @@ void StreamingJpegEncoder::writeHeaders() {
     emitByte(0); emitByte(63); emitByte(0);
 }
 
-bool StreamingJpegEncoder::begin(int fd, int width, int height, int quality) {
+bool StreamingJpegEncoder::begin(
+    int fd,
+    int width,
+    int height,
+    int quality,
+    const JpegExifInfo* exif,
+    bool enableUltraHdr,
+    float ultraHdrMaxStops) {
     if (fd < 0 || width <= 0 || height <= 0 || width > 65535 || height > 65535) return false;
     fd_ = fd;
     width_ = width;
@@ -364,6 +602,12 @@ bool StreamingJpegEncoder::begin(int fd, int width, int height, int quality) {
     rowsWritten_ = 0;
     active_ = true;
     ioError_ = false;
+    ultraHdrReserved_ = false;
+    wroteUltraHdr_ = false;
+    ultraHdrMaxStops_ = std::clamp(ultraHdrMaxStops, 0.5f, 4.0f);
+    xmpLengthPatchPos_ = 0;
+    mpfTiffStartPos_ = 0;
+    mpfEntriesPatchPos_ = 0;
     prevDcY_ = 0;
     prevDcCb_ = 0;
     prevDcCr_ = 0;
@@ -379,7 +623,7 @@ bool StreamingJpegEncoder::begin(int fd, int width, int height, int quality) {
     bandBlocks_.resize(static_cast<size_t>(mcusX) * 3 * 64);
 
     initQuantTables(quality);
-    writeHeaders();
+    writeHeaders(exif, enableUltraHdr);
     return !ioError_;
 }
 
@@ -538,6 +782,204 @@ bool StreamingJpegEncoder::writeRgbaStrip(const uint8_t* rgbaPixels, int numRows
     return !ioError_;
 }
 
+std::vector<uint8_t> StreamingJpegEncoder::encodeGrayscaleGainmapJpeg(
+    const uint8_t* gainmapY, int gmW, int gmH, float maxBoostStops, int quality) {
+    std::vector<uint8_t> out;
+    if (!gainmapY || gmW <= 0 || gmH <= 0 || gmW > 65535 || gmH > 65535) return out;
+    out.reserve(static_cast<size_t>(gmW) * gmH / 4 + 2048);
+
+    auto pushU8 = [&](uint8_t b) { out.push_back(b); };
+    auto pushU16 = [&](uint16_t w) {
+        out.push_back(static_cast<uint8_t>((w >> 8) & 0xFF));
+        out.push_back(static_cast<uint8_t>(w & 0xFF));
+    };
+    auto pushBytes = [&](const uint8_t* p, size_t n) {
+        out.insert(out.end(), p, p + n);
+    };
+
+    // Quant table & Huffman tables (Y only)
+    int q = std::clamp(quality, 1, 100);
+    int scale = (q < 50) ? (5000 / q) : (200 - q * 2);
+    uint8_t qY[64];
+    float aanY[64];
+    for (int i = 0; i < 64; ++i) {
+        qY[i] = static_cast<uint8_t>(std::clamp((static_cast<int>(kStdQuantY[i]) * scale + 50) / 100, 1, 255));
+    }
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            int i = r * 8 + c;
+            aanY[i] = 1.0f / (8.0f * kAanScale[r] * kAanScale[c] * static_cast<float>(qY[i]));
+        }
+    }
+    HuffCode dcY[16] {};
+    HuffCode acY[256] {};
+    buildHuffTable(kBitsDcY, kValsDcY, dcY);
+    buildHuffTable(kBitsAcY, kValsAcY, acY);
+
+    // SOI
+    pushU16(0xFFD8);
+
+    // APP1 Gainmap XMP (Google Gain Map Format v1.0 / hdrgm)
+    char xmpBuf[640];
+    int xmpLen = std::snprintf(
+        xmpBuf, sizeof(xmpBuf),
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\" x:xmptk=\"LumaPro UltraHDR\">"
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"
+        "<rdf:Description rdf:about=\"\" xmlns:hdrgm=\"http://ns.adobe.com/hdr-gain-map/1.0/\" "
+        "hdrgm:Version=\"1.0\" "
+        "hdrgm:GainMapMin=\"0.0\" hdrgm:GainMapMax=\"%.3f\" "
+        "hdrgm:Gamma=\"1.0\" "
+        "hdrgm:OffsetSDR=\"0.015625\" hdrgm:OffsetHDR=\"0.015625\" "
+        "hdrgm:HDRCapacityMin=\"0.0\" hdrgm:HDRCapacityMax=\"%.3f\" "
+        "hdrgm:BaseRenditionIsHDR=\"False\"/>"
+        "</rdf:RDF></x:xmpmeta>",
+        maxBoostStops, maxBoostStops);
+    if (xmpLen > 0) {
+        static const char kXmpHdr[] = "http://ns.adobe.com/xap/1.0/"; // 29 bytes incl NUL
+        pushU16(0xFFE1);
+        pushU16(static_cast<uint16_t>(2 + 29 + xmpLen));
+        pushBytes(reinterpret_cast<const uint8_t*>(kXmpHdr), 29);
+        pushBytes(reinterpret_cast<const uint8_t*>(xmpBuf), static_cast<size_t>(xmpLen));
+    }
+
+    // APP2 ISO/TS 21496-1 Gain Map binary metadata (Big-Endian, single-channel, base=SDR)
+    {
+        static const char kIsoUrn[] = "urn:iso:std:iso:ts:21496:-1"; // 28 bytes incl NUL
+        std::vector<uint8_t> iso;
+        iso.reserve(64);
+        putBe16(iso, 0);          // minimum_version = 0
+        putBe16(iso, 0);          // writer_version = 0
+        iso.push_back(0x00);      // flags: is_multichannel=0, use_base_colour_space=0 (SDR base)
+        uint32_t maxMilli = static_cast<uint32_t>(std::lrintf(maxBoostStops * 1000.0f));
+        // base_hdr_headroom = 0/1
+        putBe32(iso, 0); putBe32(iso, 1);
+        // alternate_hdr_headroom = maxBoostStops
+        putBe32(iso, maxMilli); putBe32(iso, 1000);
+        // channel 0: gain_map_min = 0/1
+        putBe32(iso, 0); putBe32(iso, 1);
+        // channel 0: gain_map_max = maxBoostStops
+        putBe32(iso, maxMilli); putBe32(iso, 1000);
+        // channel 0: gamma = 1/1
+        putBe32(iso, 1); putBe32(iso, 1);
+        // channel 0: base_offset = 1/64 (0.015625)
+        putBe32(iso, 1); putBe32(iso, 64);
+        // channel 0: alternate_offset = 1/64 (0.015625)
+        putBe32(iso, 1); putBe32(iso, 64);
+
+        pushU16(0xFFE2);
+        pushU16(static_cast<uint16_t>(2 + 28 + iso.size()));
+        pushBytes(reinterpret_cast<const uint8_t*>(kIsoUrn), 28);
+        pushBytes(iso.data(), iso.size());
+    }
+
+    // DQT (Y only, table 0)
+    pushU16(0xFFDB);
+    pushU16(67);
+    pushU8(0);
+    for (int i = 0; i < 64; ++i) pushU8(qY[kZigZag[i]]);
+
+    // SOF0 (1-component grayscale baseline DCT)
+    pushU16(0xFFC0);
+    pushU16(11);
+    pushU8(8);
+    pushU16(static_cast<uint16_t>(gmH));
+    pushU16(static_cast<uint16_t>(gmW));
+    pushU8(1);
+    pushU8(1); pushU8(0x11); pushU8(0);
+
+    // DHT (DC0, AC0)
+    pushU16(0xFFC4);
+    pushU16(static_cast<uint16_t>(2 + 1 + 16 + 12));
+    pushU8(0x00);
+    pushBytes(kBitsDcY, 16);
+    pushBytes(kValsDcY, 12);
+
+    pushU16(0xFFC4);
+    pushU16(static_cast<uint16_t>(2 + 1 + 16 + 162));
+    pushU8(0x10);
+    pushBytes(kBitsAcY, 16);
+    pushBytes(kValsAcY, 162);
+
+    // SOS (1 component)
+    pushU16(0xFFDA);
+    pushU16(8);
+    pushU8(1);
+    pushU8(1); pushU8(0x00);
+    pushU8(0); pushU8(63); pushU8(0);
+
+    uint64_t bBuf = 0;
+    int bCnt = 0;
+    auto pushBits = [&](uint32_t code, int numBits) {
+        if (numBits <= 0 || numBits > 24) return;
+        uint64_t mask = (1ULL << numBits) - 1ULL;
+        bBuf = (bBuf << numBits) | (static_cast<uint64_t>(code) & mask);
+        bCnt += numBits;
+        while (bCnt >= 8) {
+            bCnt -= 8;
+            uint8_t byteVal = static_cast<uint8_t>((bBuf >> bCnt) & 0xFF);
+            out.push_back(byteVal);
+            if (byteVal == 0xFF) out.push_back(0x00);
+        }
+        bBuf &= (1ULL << bCnt) - 1ULL;
+    };
+
+    int prevDc = 0;
+    const int mcusX = (gmW + 7) / 8;
+    const int mcusY = (gmH + 7) / 8;
+    float blk[64];
+    int16_t qBlk[64];
+
+    for (int my = 0; my < mcusY; ++my) {
+        for (int mx = 0; mx < mcusX; ++mx) {
+            for (int dy = 0; dy < 8; ++dy) {
+                int sy = std::min(my * 8 + dy, gmH - 1);
+                const uint8_t* row = gainmapY + static_cast<size_t>(sy) * gmW;
+                for (int dx = 0; dx < 8; ++dx) {
+                    int sx = std::min(mx * 8 + dx, gmW - 1);
+                    blk[dy * 8 + dx] = static_cast<float>(row[sx]) - 128.0f;
+                }
+            }
+            fdctAan8x8(blk);
+            for (int zi = 0; zi < 64; ++zi) {
+                int nat = kZigZag[zi];
+                qBlk[zi] = static_cast<int16_t>(std::lrintf(blk[nat] * aanY[nat]));
+            }
+
+            int dc = std::clamp<int>(qBlk[0], -2047, 2047);
+            int diff = std::clamp(dc - prevDc, -2047, 2047);
+            prevDc += diff;
+            int cat = std::min(11, bitCategory(diff));
+            pushBits(dcY[cat].code, dcY[cat].bits);
+            if (cat > 0) {
+                uint32_t mag = (diff > 0) ? static_cast<uint32_t>(diff) : static_cast<uint32_t>(diff + (1 << cat) - 1);
+                pushBits(mag, cat);
+            }
+            int lastNz = 63;
+            while (lastNz > 0 && qBlk[lastNz] == 0) --lastNz;
+            int zr = 0;
+            for (int i = 1; i <= lastNz; ++i) {
+                int val = std::clamp<int>(qBlk[i], -1023, 1023);
+                if (val == 0) {
+                    ++zr;
+                    if (zr == 16) { pushBits(acY[0xF0].code, acY[0xF0].bits); zr = 0; }
+                } else {
+                    int acCat = std::min(10, bitCategory(val));
+                    uint8_t sym = static_cast<uint8_t>((zr << 4) | acCat);
+                    pushBits(acY[sym].code, acY[sym].bits);
+                    uint32_t mag = (val > 0) ? static_cast<uint32_t>(val) : static_cast<uint32_t>(val + (1 << acCat) - 1);
+                    pushBits(mag, acCat);
+                    zr = 0;
+                }
+            }
+            if (lastNz < 63) pushBits(acY[0x00].code, acY[0x00].bits);
+        }
+    }
+
+    if (bCnt > 0) pushBits((1U << (8 - bCnt)) - 1U, 8 - bCnt);
+    pushU16(0xFFD9); // EOI
+    return out;
+}
+
 bool StreamingJpegEncoder::finish() {
     if (!active_) return false;
     active_ = false;
@@ -548,6 +990,54 @@ bool StreamingJpegEncoder::finish() {
     flushBits();
     emitWord(0xFFD9); // EOI
     return flushOutBuffer();
+}
+
+bool StreamingJpegEncoder::finishWithUltraHdrGainmap(const uint8_t* gainmapY, int gmWidth, int gmHeight) {
+    if (!finish()) return false;
+    if (!ultraHdrReserved_ || !gainmapY || gmWidth <= 0 || gmHeight <= 0) {
+        return true;
+    }
+
+    const size_t primarySize = totalBytesWritten_;
+    std::vector<uint8_t> gmJpeg = encodeGrayscaleGainmapJpeg(gainmapY, gmWidth, gmHeight, ultraHdrMaxStops_, 88);
+    if (gmJpeg.empty()) return true;
+
+    // 1. Patch exact Item:Length="<digits>" + trailing XML whitespace inside Primary APP1 XMP (26 bytes)
+    char lenAttr[32];
+    int nChars = std::snprintf(lenAttr, sizeof(lenAttr), "Item:Length=\"%zu\"", gmJpeg.size());
+    if (nChars < 0 || nChars > 26) return false;
+    for (int i = nChars; i < 26; ++i) lenAttr[i] = ' ';
+    if (!pwriteAll(fd_, static_cast<off_t>(xmpLengthPatchPos_),
+                   reinterpret_cast<const uint8_t*>(lenAttr), 26)) {
+        return false;
+    }
+
+    // 2. Patch Primary & GainMap MPF entries (offsets are relative to MPF TIFF 'M','M' header!)
+    uint8_t entries[32] {};
+    // Entry 0 (Primary): attr = 0x030000, size = primarySize, offset = 0
+    patchBe32(entries + 0,  0x030000U);
+    patchBe32(entries + 4,  static_cast<uint32_t>(primarySize));
+    patchBe32(entries + 8,  0U);
+    patchBe32(entries + 12, 0U);
+    // Entry 1 (GainMap): attr = 0x000000, size = gmJpeg.size(), offset = primarySize - mpfTiffStartPos_
+    uint32_t relOffset = (primarySize > mpfTiffStartPos_)
+        ? static_cast<uint32_t>(primarySize - mpfTiffStartPos_)
+        : 0U;
+    patchBe32(entries + 16, 0x000000U);
+    patchBe32(entries + 20, static_cast<uint32_t>(gmJpeg.size()));
+    patchBe32(entries + 24, relOffset);
+    patchBe32(entries + 28, 0U);
+    if (!pwriteAll(fd_, static_cast<off_t>(mpfEntriesPatchPos_), entries, 32)) {
+        return false;
+    }
+
+    // 3. Append secondary Gainmap JPEG immediately after Primary EOI!
+    if (!writeAll(fd_, gmJpeg.data(), gmJpeg.size())) {
+        return false;
+    }
+    totalBytesWritten_ += gmJpeg.size();
+    wroteUltraHdr_ = true;
+    return true;
 }
 
 } // namespace lumapro

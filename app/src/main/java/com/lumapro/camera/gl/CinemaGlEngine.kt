@@ -21,11 +21,11 @@ import com.lumapro.camera.camera.XydriCamXProfile
 import com.lumapro.camera.model.ColorGradeParams
 import com.lumapro.camera.model.ColorPreset
 import com.lumapro.camera.model.CustomLutInfo
+import com.lumapro.camera.model.SceneFrameMetrics
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import kotlin.math.max
-import kotlin.math.min
 
 /**
  * Hardware-Accelerated OpenGL ES 3.0 Camera & RAW DirectLog Engine (v6.0):
@@ -53,6 +53,8 @@ class CinemaGlEngine(
         private const val TAG = "CinemaGlEngine"
         private const val ANALYSIS_W = 64
         private const val ANALYSIS_H = 48
+        private const val ANALYSIS_BYTES_LEN = ANALYSIS_W * ANALYSIS_H * 4
+        private const val POSTVIEW_SIZE = 160
 
         private const val VERTEX_SHADER = """#version 300 es
             layout(location = 0) in vec2 aPos;
@@ -61,6 +63,7 @@ class CinemaGlEngine(
             uniform vec2 uCropScale;
             uniform vec2 uCropOffset;
             out vec2 vTexCoord;
+            out vec2 vCenterTexCoord;
             out vec2 vScreenUv;
             void main() {
                 gl_Position = vec4(aPos, 0.0, 1.0);
@@ -68,6 +71,8 @@ class CinemaGlEngine(
                 vec2 cropped = (aTexCoord - 0.5) * uCropScale + 0.5 + uCropOffset;
                 vec4 transformed = uStMatrix * vec4(cropped, 0.0, 1.0);
                 vTexCoord = transformed.xy;
+                vec4 centerTransformed = uStMatrix * vec4(0.5 + uCropOffset, 0.0, 1.0);
+                vCenterTexCoord = centerTransformed.xy;
             }
         """
 
@@ -85,6 +90,16 @@ class CinemaGlEngine(
         private const val SHARED_COLOR_FUNCTIONS = """
             float luma(vec3 c) {
                 return dot(c, vec3(0.2126, 0.7152, 0.0722));
+            }
+
+            // Mali-G720 / GLSL ES 3.00 NaN-proof power helpers: pow(x, y) is undefined (NaN -> pure black!)
+            // when x <= 0.0 (such as 1.0 - yN on peak-white specular reflections!).
+            float safePow(float b, float e) {
+                return (b <= 1e-6) ? 0.0 : pow(b, e);
+            }
+
+            vec3 safePow3(vec3 b, vec3 e) {
+                return mix(vec3(0.0), pow(max(b, vec3(1e-6)), e), step(vec3(1e-6), b));
             }
 
             vec3 rgb2hsv(vec3 c) {
@@ -106,8 +121,8 @@ class CinemaGlEngine(
                 vec3 hsv = rgb2hsv(clamp(c, 0.0, 1.0));
                 float skinMask = (1.0 - smoothstep(0.04, 0.10, hsv.x)) * smoothstep(0.015, 0.035, hsv.x)
                                * smoothstep(0.18, 0.45, hsv.y) * smoothstep(0.22, 0.55, hsv.z);
-                hsv.x = fract(hsv.x + skinMask * 0.006);
-                hsv.y *= (1.0 - skinMask * 0.08);
+                hsv.x = fract(hsv.x + skinMask * 0.004);
+                hsv.y *= (1.0 - skinMask * 0.025);
                 return clamp(hsv2rgb(hsv), 0.0, 1.0);
             }
 
@@ -126,7 +141,7 @@ class CinemaGlEngine(
                     return clamp(r, 0.0, 1.0);
                 } else if (id == 3) {
                     vec3 g = c * vec3(1.04, 1.02, 0.91);
-                    g = pow(clamp(g, 0.0, 1.0), vec3(0.97));
+                    g = safePow3(clamp(g, 0.0, 1.0), vec3(0.97));
                     return clamp(g, 0.0, 1.0);
                 } else if (id == 4) {
                     vec3 k = c * vec3(0.94, 1.00, 1.07);
@@ -164,28 +179,28 @@ class CinemaGlEngine(
                 } else if (id == 10) {
                     vec3 n = mix(vec3(y), c, 0.62);
                     n *= vec3(0.92, 0.98, 1.06);
-                    n = pow(clamp(n, 0.0, 1.0), vec3(1.14));
+                    n = safePow3(clamp(n, 0.0, 1.0), vec3(1.14));
                     n = (n - 0.5) * 1.22 + 0.48;
                     return clamp(n, 0.0, 1.0);
                 } else if (id == 11) {
                     vec3 cy = c;
-                    cy.r = pow(clamp(cy.r, 0.0, 1.0), 0.94) * 1.05;
+                    cy.r = safePow(clamp(cy.r, 0.0, 1.0), 0.94) * 1.05;
                     cy.g = cy.g * 0.95;
-                    cy.b = pow(clamp(cy.b, 0.0, 1.0), 0.88) * 1.15;
+                    cy.b = safePow(clamp(cy.b, 0.0, 1.0), 0.88) * 1.15;
                     cy = (cy - 0.5) * 1.16 + 0.5;
                     return clamp(cy, 0.0, 1.0);
                 } else if (id == 12) {
-                    vec3 lin = pow(clamp(c, 0.0, 1.0), vec3(2.2));
+                    vec3 lin = safePow3(clamp(c, 0.0, 1.0), vec3(2.2));
                     vec3 lg = log2(lin * 15.0 + 0.14) / log2(15.14);
                     lg = clamp(lg * 0.82 + 0.10, 0.04, 0.94);
                     return mix(vec3(luma(lg)), lg, 0.72);
                 } else if (id == 13) {
-                    vec3 lin = pow(clamp(c, 0.0, 1.0), vec3(2.2));
+                    vec3 lin = safePow3(clamp(c, 0.0, 1.0), vec3(2.2));
                     vec3 sl = (log(lin * 10.0 + 0.05) / log(10.05)) * 0.78 + 0.12;
                     sl = clamp(sl, 0.06, 0.92);
                     return mix(vec3(luma(sl)), sl, 0.68);
                 } else if (id == 14) {
-                    vec3 fl = pow(clamp(c, 0.0, 1.0), vec3(0.78));
+                    vec3 fl = safePow3(clamp(c, 0.0, 1.0), vec3(0.78));
                     fl = fl * 0.80 + 0.10;
                     return mix(vec3(luma(fl)), fl, 0.75);
                 } else if (id == 15) {
@@ -215,7 +230,7 @@ class CinemaGlEngine(
                     float yZ = luma(zl);
                     zl = zl * 0.96 + 0.018;
                     zl = (zl - 0.48) * 1.11 + 0.48;
-                    float shMask = pow(1.0 - clamp(yZ, 0.0, 1.0), 1.8);
+                    float shMask = safePow(1.0 - clamp(yZ, 0.0, 1.0), 1.8);
                     float hiMask = smoothstep(0.45, 0.92, yZ);
                     zl += vec3(-0.012, 0.004, 0.022) * shMask;
                     zl *= mix(vec3(1.0), vec3(1.025, 1.008, 0.965), hiMask);
@@ -234,7 +249,7 @@ class CinemaGlEngine(
                     // iPhone Pro Video: clean Smart-HDR shadow lift, honest warm-neutral skin, crisp skies & silky highlights
                     vec3 ip = clamp(c, 0.0, 1.0);
                     float yI = luma(ip);
-                    ip += ip * (0.075 * pow(1.0 - yI, 2.3));
+                    ip += ip * (0.075 * safePow(1.0 - clamp(yI, 0.0, 1.0), 2.3));
                     float pk = max(ip.r, max(ip.g, ip.b));
                     if (pk > 0.78) {
                         float ex = pk - 0.78;
@@ -301,21 +316,32 @@ class CinemaGlEngine(
                 precision highp sampler3D;
 
                 in vec2 vTexCoord;
+                in vec2 vCenterTexCoord;
                 in vec2 vScreenUv;
                 out vec4 fragColor;
 
                 uniform $samplerType uCameraTex;
                 uniform sampler3D uLutTex;
+                uniform sampler3D uPresetLutTex;
                 uniform int uHasLut;
+                uniform int uLutSize;
                 uniform float uLutIntensity;
                 uniform int uApplyLutThisPass;
+                uniform int uHasPresetLut;
+                uniform int uPresetLutSize;
                 uniform vec2 uTexelSize;
 
                 uniform int uPresetId;
                 uniform float uPresetIntensity;
                 uniform int uVideoNaturalMode;
                 uniform int uSkinGuard;
+                uniform float uStyleTone;
+                uniform float uStyleColor;
+                uniform float uHalation;
+                uniform float uSkinSmooth;
+                uniform float uAspectRatio;
                 uniform float uDenoise;
+                uniform float uChromaDenoiseBoost;
                 uniform float uSharpness;
                 uniform float uTone;
                 uniform float uWarmth;
@@ -332,15 +358,18 @@ class CinemaGlEngine(
                 uniform int uFocusPeaking;
                 uniform float uZebraThreshold;
                 uniform int uFalseColor;
+                uniform float uLoupeZoom;
+                uniform float uOuterFrameZoom;
 
                 $SHARED_COLOR_FUNCTIONS
 
                 void main() {
-                    vec3 center = texture(uCameraTex, vTexCoord).rgb;
-                    vec3 n = texture(uCameraTex, vTexCoord + vec2(0.0, uTexelSize.y)).rgb;
-                    vec3 s = texture(uCameraTex, vTexCoord - vec2(0.0, uTexelSize.y)).rgb;
-                    vec3 e = texture(uCameraTex, vTexCoord + vec2(uTexelSize.x, 0.0)).rgb;
-                    vec3 w = texture(uCameraTex, vTexCoord - vec2(uTexelSize.x, 0.0)).rgb;
+                    // Clamp OES YUV->RGB fetches immediately so MediaTek specular overshoots (>1.0 or <0.0) never cause NaN!
+                    vec3 center = clamp(texture(uCameraTex, vTexCoord).rgb, 0.0, 1.0);
+                    vec3 n = clamp(texture(uCameraTex, vTexCoord + vec2(0.0, uTexelSize.y)).rgb, 0.0, 1.0);
+                    vec3 s = clamp(texture(uCameraTex, vTexCoord - vec2(0.0, uTexelSize.y)).rgb, 0.0, 1.0);
+                    vec3 e = clamp(texture(uCameraTex, vTexCoord + vec2(uTexelSize.x, 0.0)).rgb, 0.0, 1.0);
+                    vec3 w = clamp(texture(uCameraTex, vTexCoord - vec2(uTexelSize.x, 0.0)).rgb, 0.0, 1.0);
 
                     vec3 c = center;
 
@@ -357,7 +386,38 @@ class CinemaGlEngine(
                         float we = exp(-dot(e - center, e - center) * inv2s2); sum += e * we; wSum += we;
                         float ww = exp(-dot(w - center, w - center) * inv2s2); sum += w * ww; wSum += ww;
 
-                        c = mix(center, sum / wSum, clamp(uDenoise * 1.10, 0.0, 1.0));
+                        c = clamp(mix(center, sum / max(wSum, 1e-4), clamp(uDenoise * 1.10, 0.0, 1.0)), 0.0, 1.0);
+                    }
+
+                    // 1b. Luma-Preserving YCbCr Chroma-Only Denoise (eliminates UW 0.6x & Video/Cinema shadow color blotches!)
+                    if (uChromaDenoiseBoost > 0.01) {
+                        float cy = 0.2990 * c.r + 0.5870 * c.g + 0.1140 * c.b;
+                        vec2 cC = vec2(-0.1687 * c.r - 0.3313 * c.g + 0.5000 * c.b,
+                                        0.5000 * c.r - 0.4187 * c.g - 0.0813 * c.b);
+                        vec2 cStep = uTexelSize * 2.2;
+                        vec3 d0 = clamp(texture(uCameraTex, vTexCoord + vec2( cStep.x,  cStep.y)).rgb, 0.0, 1.0);
+                        vec3 d1 = clamp(texture(uCameraTex, vTexCoord + vec2(-cStep.x,  cStep.y)).rgb, 0.0, 1.0);
+                        vec3 d2 = clamp(texture(uCameraTex, vTexCoord + vec2( cStep.x, -cStep.y)).rgb, 0.0, 1.0);
+                        vec3 d3 = clamp(texture(uCameraTex, vTexCoord + vec2(-cStep.x, -cStep.y)).rgb, 0.0, 1.0);
+                        vec2 sumCh = cC;
+                        float wCh = 1.0;
+                        float inv2sY = 1.0 / (2.0 * 0.085 * 0.085);
+                        vec3 taps[8] = vec3[8](n, s, e, w, d0, d1, d2, d3);
+                        for (int i = 0; i < 8; ++i) {
+                            float ty = 0.2990 * taps[i].r + 0.5870 * taps[i].g + 0.1140 * taps[i].b;
+                            vec2 tc = vec2(-0.1687 * taps[i].r - 0.3313 * taps[i].g + 0.5000 * taps[i].b,
+                                            0.5000 * taps[i].r - 0.4187 * taps[i].g - 0.0813 * taps[i].b);
+                            float wt = exp(-((ty - cy) * (ty - cy)) * inv2sY);
+                            sumCh += tc * wt;
+                            wCh += wt;
+                        }
+                        float shBoost = mix(1.0, 0.55, smoothstep(0.18, 0.65, cy));
+                        vec2 cleanCh = mix(cC, sumCh / wCh, clamp(uChromaDenoiseBoost * shBoost, 0.0, 0.88));
+                        c = clamp(vec3(
+                            cy + 1.4020 * cleanCh.y,
+                            cy - 0.3441 * cleanCh.x - 0.7141 * cleanCh.y,
+                            cy + 1.7720 * cleanCh.x
+                        ), 0.0, 1.0);
                     }
 
                     // 2. Coring Smart Sharpness (disabled automatically in True-to-Life Video Natural mode unless user raises Sharpness)
@@ -372,9 +432,9 @@ class CinemaGlEngine(
 
                     // 2b. Video Mode True-to-Life Natural Profile (neutralizes Xiaomi/MTK ISP punchy consumer saturation & contrast)
                     if (uVideoNaturalMode == 1 && uPresetId == 0) {
-                        float yN = luma(c);
+                        float yN = clamp(luma(c), 0.0, 1.0);
                         vec3 nat = (c - 0.5) * 0.92 + 0.5;
-                        nat += nat * (0.045 * pow(1.0 - yN, 2.2));
+                        nat += nat * (0.045 * safePow(1.0 - yN, 2.2));
                         float maxN = max(nat.r, max(nat.g, nat.b));
                         float minN = min(nat.r, min(nat.g, nat.b));
                         float satScale = mix(0.88, 0.78, smoothstep(0.25, 0.70, maxN - minN));
@@ -387,7 +447,6 @@ class CinemaGlEngine(
                         }
                         c = clamp(nat, 0.0, 1.0);
                     } else if (uPresetId == 0) {
-                        // Subtle Standard-mode real-time video highlight roll-off (preserves sky & lamp detail at 4K60!)
                         float peakV = max(c.r, max(c.g, c.b));
                         if (peakV > 0.84) {
                             float ex = peakV - 0.84;
@@ -398,13 +457,45 @@ class CinemaGlEngine(
 
                     if (uSkinGuard == 1) c = applySkinToneGuard(c);
 
-                    float y0 = luma(c);
-                    if (abs(uShadows) > 0.005) c += c * (uShadows * 0.75 * pow(1.0 - y0, 2.2));
-                    if (abs(uHighlights) > 0.005) c += (uHighlights * 0.40 * pow(y0, 2.2));
+                    // Phase 5B 2D Photographic Styles (Tone x Color with skin-tone protection — identical to Vulkan 1.3!)
+                    if (abs(uStyleTone) > 0.005 || abs(uStyleColor) > 0.005) {
+                        if (abs(uStyleTone) > 0.005) {
+                            float ySt = clamp(luma(c), 0.0, 1.0);
+                            float shWeight = safePow(1.0 - ySt, 1.85);
+                            float midWeight = 4.0 * ySt * (1.0 - ySt);
+                            if (uStyleTone < 0.0) {
+                                float d = -uStyleTone;
+                                float yTarget = clamp(ySt * (1.0 - 0.34 * d * shWeight), 0.0, 1.0);
+                                yTarget = clamp((yTarget - 0.48) * (1.0 + 0.22 * d) + 0.48, 0.0, 1.0);
+                                float sc = (ySt > 0.001) ? (yTarget / ySt) : 0.0;
+                                c = clamp(c * sc, 0.0, 1.0);
+                            } else {
+                                float yTarget = clamp(ySt + uStyleTone * (0.20 * shWeight * ySt + 0.12 * midWeight), 0.0, 1.0);
+                                float sc = (ySt > 0.001) ? (yTarget / ySt) : 1.0;
+                                c = clamp(c * sc, 0.0, 1.0);
+                            }
+                        }
+                        if (abs(uStyleColor) > 0.005) {
+                            float yC2 = luma(c);
+                            if (uStyleColor <= -0.95) {
+                                c = vec3(clamp(dot(c, vec3(0.38, 0.50, 0.12)), 0.0, 1.0));
+                            } else {
+                                vec3 hsvSt = rgb2hsv(clamp(c, 0.0, 1.0));
+                                float skinProt = (1.0 - smoothstep(0.045, 0.115, hsvSt.x)) * smoothstep(0.015, 0.035, hsvSt.x)
+                                               * smoothstep(0.14, 0.38, hsvSt.y) * smoothstep(0.18, 0.48, hsvSt.z);
+                                float satDelta = uStyleColor * mix(0.62, 0.18, skinProt);
+                                c = clamp(mix(vec3(yC2), c, clamp(1.0 + satDelta, 0.0, 1.75)), 0.0, 1.0);
+                            }
+                        }
+                    }
+
+                    float y0 = clamp(luma(c), 0.0, 1.0);
+                    if (abs(uShadows) > 0.005) c += c * (uShadows * 0.75 * safePow(1.0 - y0, 2.2));
+                    if (abs(uHighlights) > 0.005) c += (uHighlights * 0.40 * safePow(y0, 2.2));
 
                     if (abs(uTone) > 0.005) {
                         float gamma = pow(2.0, -uTone * 0.50);
-                        c = pow(clamp(c, 0.0, 1.0), vec3(gamma));
+                        c = safePow3(clamp(c, 0.0, 1.0), vec3(gamma));
                     }
                     if (abs(uWarmth) > 0.005) {
                         c.r *= (1.0 + uWarmth * 0.10);
@@ -421,24 +512,87 @@ class CinemaGlEngine(
                     c = mix(vec3(y1), c, clamp(vibFactor * (1.0 + uSaturation), 0.0, 2.0));
                     c = clamp(c, 0.0, 1.0);
 
-                    if (uPresetId > 0 && uPresetIntensity > 0.005) {
-                        vec3 styled = applyPreset(c, uPresetId);
-                        c = mix(c, styled, uPresetIntensity);
+                    // Baked 33x33x33 Preset 3D LUT (Leica Auth/Vib/BW/HC, ZEL, iPhone, Sony, Portra, Fuji)
+                    if (uPresetIntensity > 0.005) {
+                        if (uHasPresetLut == 1 && uPresetLutSize >= 2) {
+                            float pN = float(uPresetLutSize);
+                            vec3 pUv = (clamp(c, 0.0, 1.0) * (pN - 1.0) + 0.5) / pN;
+                            vec3 pCol = texture(uPresetLutTex, pUv).rgb;
+                            c = clamp(mix(c, pCol, clamp(uPresetIntensity, 0.0, 1.0)), 0.0, 1.0);
+                        } else if (uPresetId > 0) {
+                            vec3 styled = applyPreset(c, uPresetId);
+                            c = mix(c, styled, uPresetIntensity);
+                        }
                     }
 
                     if (uHasLut == 1 && uApplyLutThisPass == 1 && uLutIntensity > 0.005) {
-                        vec3 lutColor = texture(uLutTex, clamp(c, 0.0, 1.0)).rgb;
+                        float lN = float(max(uLutSize, 2));
+                        vec3 lUv = (clamp(c, 0.0, 1.0) * (lN - 1.0) + 0.5) / lN;
+                        vec3 lutColor = texture(uLutTex, lUv).rgb;
                         c = mix(c, lutColor, uLutIntensity);
                     }
 
+                    // Soft warm optical highlight halation / bloom (strictly skipped on Natural when uHalation == 0!)
+                    if (uHalation > 0.005) {
+                        vec2 hStep = uTexelSize * 6.0;
+                        vec3 h0 = clamp(texture(uCameraTex, vTexCoord + vec2( hStep.x,  hStep.y)).rgb, 0.0, 1.0);
+                        vec3 h1 = clamp(texture(uCameraTex, vTexCoord + vec2(-hStep.x,  hStep.y)).rgb, 0.0, 1.0);
+                        vec3 h2 = clamp(texture(uCameraTex, vTexCoord + vec2( hStep.x, -hStep.y)).rgb, 0.0, 1.0);
+                        vec3 h3 = clamp(texture(uCameraTex, vTexCoord + vec2(-hStep.x, -hStep.y)).rgb, 0.0, 1.0);
+                        vec3 hGlow = h0 * smoothstep(0.76, 1.0, max(h0.r, max(h0.g, h0.b)))
+                                   + h1 * smoothstep(0.76, 1.0, max(h1.r, max(h1.g, h1.b)))
+                                   + h2 * smoothstep(0.76, 1.0, max(h2.r, max(h2.g, h2.b)))
+                                   + h3 * smoothstep(0.76, 1.0, max(h3.r, max(h3.g, h3.b)));
+                        vec3 bloom = clamp(hGlow * 0.25 * vec3(1.18, 0.76, 0.54) * (uHalation * 0.52), 0.0, 0.45);
+                        c = clamp(vec3(1.0) - (vec3(1.0) - c) * (vec3(1.0) - bloom), 0.0, 1.0);
+                    }
+
+                    // Phase 5C Lightweight Edge-Preserving Skin Bilateral Fallback (STRICTLY skipped at 0.0!)
+                    if (uSkinSmooth > 0.005) {
+                        float sy = luma(c);
+                        float cb = -0.1687 * c.r - 0.3313 * c.g + 0.5000 * c.b;
+                        float cr =  0.5000 * c.r - 0.4187 * c.g - 0.0813 * c.b;
+                        float cbGate = smoothstep(-0.22, -0.14, cb) * (1.0 - smoothstep(-0.04, 0.01, cb));
+                        float crGate = smoothstep(0.03, 0.08, cr) * (1.0 - smoothstep(0.20, 0.26, cr));
+                        float yGate  = smoothstep(0.14, 0.26, sy) * (1.0 - smoothstep(0.88, 0.96, sy));
+                        float sMask  = cbGate * crGate * yGate;
+                        if (sMask > 0.01) {
+                            vec2 skStep = uTexelSize * mix(1.5, 3.0, clamp(uSkinSmooth, 0.0, 1.0));
+                            vec3 sN = clamp(texture(uCameraTex, vTexCoord + vec2(0.0, -skStep.y)).rgb, 0.0, 1.0);
+                            vec3 sS = clamp(texture(uCameraTex, vTexCoord + vec2(0.0,  skStep.y)).rgb, 0.0, 1.0);
+                            vec3 sW = clamp(texture(uCameraTex, vTexCoord + vec2(-skStep.x, 0.0)).rgb, 0.0, 1.0);
+                            vec3 sE = clamp(texture(uCameraTex, vTexCoord + vec2( skStep.x, 0.0)).rgb, 0.0, 1.0);
+                            float eMag = abs(luma(sE) - luma(sW)) + abs(luma(sS) - luma(sN));
+                            float edgeKeep = 1.0 - smoothstep(0.04, 0.14, eMag);
+                            float inv2s = 1.0 / (2.0 * 0.055 * 0.055);
+                            float wN = exp(-pow(luma(sN) - sy, 2.0) * inv2s);
+                            float wS = exp(-pow(luma(sS) - sy, 2.0) * inv2s);
+                            float wW = exp(-pow(luma(sW) - sy, 2.0) * inv2s);
+                            float wE = exp(-pow(luma(sE) - sy, 2.0) * inv2s);
+                            vec3 sm = (c + sN * wN + sS * wS + sW * wW + sE * wE) / (1.0 + wN + wS + wW + wE);
+                            c = mix(c, sm, sMask * edgeKeep * clamp(uSkinSmooth, 0.0, 1.0) * 0.62);
+                        }
+                    }
+
+                    // Midtone-weighted organic silver-halide film grain (0 on Natural!)
                     if (uGrain > 0.005) {
-                        float noise = (hash12(vScreenUv * 720.0 + vec2(uTime * 17.3, uTime * 31.7)) - 0.5) * uGrain * 0.30;
+                        float yG = luma(c);
+                        float midBell = 0.25 + 0.75 * clamp(4.0 * yG * (1.0 - yG), 0.0, 1.0);
+                        vec2 gCoord = floor(vScreenUv * 640.0);
+                        float n1 = hash12(gCoord + vec2(uTime * 17.3, uTime * 31.7));
+                        float n2 = hash12(gCoord * 1.7 + vec2(uTime * 11.1, uTime * 47.9));
+                        float noise = ((n1 + n2) * 0.5 - 0.5) * uGrain * 0.22 * midBell;
                         c = clamp(c + vec3(noise), 0.0, 1.0);
                     }
+
+                    // Optical cos^4 Leica-style elliptical corner vignette (0 on Natural!)
                     if (uVignette > 0.005) {
-                        float dist = distance(vScreenUv, vec2(0.5));
-                        float vig = 1.0 - smoothstep(0.25, 0.85, dist * (1.0 + uVignette * 0.6));
-                        c *= mix(1.0, vig, uVignette);
+                        float vigAmt = clamp(uVignette, 0.0, 1.0);
+                        float ar = clamp(uAspectRatio, 0.5, 2.2);
+                        vec2 dv = (vScreenUv - vec2(0.5)) * vec2(ar >= 1.0 ? 1.0 : ar, ar >= 1.0 ? (1.0 / ar) : 1.0) * 2.0;
+                        float r2 = dot(dv, dv);
+                        float opticalFalloff = pow(clamp(1.0 - r2 * (0.28 + 0.24 * vigAmt), 0.14, 1.0), 1.85 + 0.85 * vigAmt);
+                        c *= mix(1.0, opticalFalloff, vigAmt);
                     }
 
                     if (uIsDisplayPass == 1) {
@@ -459,9 +613,55 @@ class CinemaGlEngine(
                                 }
                             }
                         }
+
+                        // iPhone-style View Outside Frame: translucent darkened border around active 28mm/35mm/48mm frame
+                        if (uOuterFrameZoom > 1.04) {
+                            float halfCrop = 0.5 / uOuterFrameZoom;
+                            vec2 dFrame = abs(vScreenUv - vec2(0.5));
+                            float maxD = max(dFrame.x, dFrame.y);
+                            if (maxD > halfCrop) {
+                                c *= 0.44;
+                            }
+                            if (abs(maxD - halfCrop) < 0.0024 && dFrame.x <= halfCrop + 0.003 && dFrame.y <= halfCrop + 0.003) {
+                                c = mix(c, vec3(1.0, 1.0, 1.0), 0.68);
+                            }
+                        }
+
+                        // Automatic 2x/4x Center Magnifier Loupe with live Focus Peaking when adjusting Manual Focus (MF)
+                        if (uLoupeZoom > 1.05) {
+                            vec2 dLoupe = abs(vScreenUv - vec2(0.5));
+                            float boxD = max(dLoupe.x, dLoupe.y);
+                            float loupeR = 0.21;
+                            if (boxD < loupeR) {
+                                vec2 magUv = vCenterTexCoord + (vTexCoord - vCenterTexCoord) / uLoupeZoom;
+                                vec2 mStep = uTexelSize / uLoupeZoom;
+                                vec3 mC = clamp(texture(uCameraTex, magUv).rgb, 0.0, 1.0);
+                                vec3 mN = clamp(texture(uCameraTex, magUv + vec2(0.0, mStep.y)).rgb, 0.0, 1.0);
+                                vec3 mS = clamp(texture(uCameraTex, magUv - vec2(0.0, mStep.y)).rgb, 0.0, 1.0);
+                                vec3 mE = clamp(texture(uCameraTex, magUv + vec2(mStep.x, 0.0)).rgb, 0.0, 1.0);
+                                vec3 mW = clamp(texture(uCameraTex, magUv - vec2(mStep.x, 0.0)).rgb, 0.0, 1.0);
+                                float mgx = luma(mE) - luma(mW);
+                                float mgy = luma(mN) - luma(mS);
+                                float mEdge = sqrt(mgx * mgx + mgy * mgy);
+                                if (mEdge > 0.14) {
+                                    mC = mix(mC, vec3(0.18, 0.96, 0.42), clamp((mEdge - 0.14) * 5.0, 0.35, 0.92));
+                                }
+                                // Center micro-crosshair inside loupe
+                                if ((dLoupe.x < 0.0018 && dLoupe.y < 0.025) || (dLoupe.y < 0.0018 && dLoupe.x < 0.025)) {
+                                    mC = mix(mC, vec3(1.0, 0.84, 0.04), 0.75);
+                                }
+                                c = mC;
+                            }
+                            if (abs(boxD - loupeR) < 0.0035 && dLoupe.x <= loupeR + 0.004 && dLoupe.y <= loupeR + 0.004) {
+                                c = vec3(1.0, 0.84, 0.04);
+                            }
+                        }
                     }
 
-                    fragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+                    // Final NaN / Inf guard: guarantees Mali-G720 can NEVER output black NaN pixels on specular peaks
+                    bvec3 nonFinite = bvec3(isnan(c.r) || isinf(c.r), isnan(c.g) || isinf(c.g), isnan(c.b) || isinf(c.b));
+                    c = mix(clamp(c, 0.0, 1.0), center, nonFinite);
+                    fragColor = vec4(c, 1.0);
                 }
             """
         }
@@ -479,8 +679,9 @@ class CinemaGlEngine(
             out vec4 fragColor;
 
             uniform sampler2D uRawTex;     // GL_RG8 little-endian 16-bit Bayer on TEXTURE0
-            uniform sampler3D uLutTex;     // 3D LUT (or dummy 2x2x2 identity) on TEXTURE1
+            uniform sampler3D uLutTex;     // User 3D LUT (or dummy 2x2x2 identity) on TEXTURE1
             uniform sampler2D uLscTex;     // Hardware LensShadingMap GL_RGBA16F on TEXTURE2
+            uniform sampler3D uPresetLutTex; // Built-in 33^3 Preset 3D LUT on TEXTURE3
             uniform ivec2 uLscSize;
             uniform ivec2 uRawSize;
             uniform int uCfaPattern;       // 0=RGGB, 1=GRBG, 2=GBRG, 3=BGGR
@@ -498,13 +699,19 @@ class CinemaGlEngine(
             uniform int uHighQualityInterp; // 1 for Photo/Super-Res (5x5 Malvar), 0 for blazing-fast 30fps live 4K video
 
             uniform int uHasLut;
+            uniform int uLutSize;
             uniform float uLutIntensity;
             uniform int uApplyLutThisPass;
+            uniform int uHasPresetLut;
+            uniform int uPresetLutSize;
 
             uniform int uPresetId;
             uniform float uPresetIntensity;
             uniform int uVideoNaturalMode;
             uniform int uSkinGuard;
+            uniform float uStyleTone;
+            uniform float uStyleColor;
+            uniform float uAspectRatio;
             uniform float uDenoise;
             uniform float uSharpness;
             uniform float uTone;
@@ -718,8 +925,22 @@ class CinemaGlEngine(
                     quickEdge = abs(luma(c00) - luma(c10)) + abs(luma(c00) - luma(c01));
                 } else {
                     ivec2 pc = ivec2(floor(sensorPos + 0.5));
-                    camRgb = demosaicFastDirectional(pc);
-                    rawGreen = camRgb.g;
+                    vec3 c0 = demosaicFastDirectional(pc);
+                    // Fast 5-tap color-difference chroma denoise (smooths R-G / B-G across Bayer cells, keeps G 100% crisp!)
+                    vec3 cL = demosaicFastDirectional(pc + ivec2(-2,  0));
+                    vec3 cR = demosaicFastDirectional(pc + ivec2( 2,  0));
+                    vec3 cU = demosaicFastDirectional(pc + ivec2( 0, -2));
+                    vec3 cD = demosaicFastDirectional(pc + ivec2( 0,  2));
+                    float gRef = c0.g;
+                    float wL = exp(-abs(cL.g - gRef) * 18.0);
+                    float wR = exp(-abs(cR.g - gRef) * 18.0);
+                    float wU = exp(-abs(cU.g - gRef) * 18.0);
+                    float wD = exp(-abs(cD.g - gRef) * 18.0);
+                    float wSum = 1.0 + wL + wR + wU + wD;
+                    float drAvg = ((c0.r - c0.g) + (cL.r - cL.g) * wL + (cR.r - cR.g) * wR + (cU.r - cU.g) * wU + (cD.r - cD.g) * wD) / wSum;
+                    float dbAvg = ((c0.b - c0.g) + (cL.b - cL.g) * wL + (cR.b - cR.g) * wR + (cU.b - cU.g) * wU + (cD.b - cD.g) * wD) / wSum;
+                    camRgb = vec3(max(0.0, gRef + drAvg), gRef, max(0.0, gRef + dbAvg));
+                    rawGreen = gRef;
                     if (uFocusPeaking == 1 && uIsDisplayPass == 1) {
                         float g0 = readRawLinear(pc);
                         quickEdge = abs(g0 - readRawLinear(pc + ivec2(2, 0))) + abs(g0 - readRawLinear(pc + ivec2(0, 2)));
@@ -768,10 +989,42 @@ class CinemaGlEngine(
 
                 if (uSkinGuard == 1 && !isDirectLog) c = applySkinToneGuard(c);
 
-                float y0 = luma(c);
-                if (abs(uShadows) > 0.005) c += c * (uShadows * 0.70 * pow(1.0 - y0, 2.2));
-                if (abs(uHighlights) > 0.005) c += (uHighlights * 0.35 * pow(y0, 2.2));
-                if (abs(uTone) > 0.005) c = pow(clamp(c, 0.0, 1.0), vec3(pow(2.0, -uTone * 0.50)));
+                // Phase 5B 2D Photographic Styles (Tone x Color with skin-tone protection)
+                if (!isDirectLog && (abs(uStyleTone) > 0.005 || abs(uStyleColor) > 0.005)) {
+                    if (abs(uStyleTone) > 0.005) {
+                        float ySt = clamp(luma(c), 0.0, 1.0);
+                        float shWeight = safePow(1.0 - ySt, 1.85);
+                        float midWeight = 4.0 * ySt * (1.0 - ySt);
+                        if (uStyleTone < 0.0) {
+                            float d = -uStyleTone;
+                            float yTarget = clamp(ySt * (1.0 - 0.34 * d * shWeight), 0.0, 1.0);
+                            yTarget = clamp((yTarget - 0.48) * (1.0 + 0.22 * d) + 0.48, 0.0, 1.0);
+                            float sc = (ySt > 0.001) ? (yTarget / ySt) : 0.0;
+                            c = clamp(c * sc, 0.0, 1.0);
+                        } else {
+                            float yTarget = clamp(ySt + uStyleTone * (0.20 * shWeight * ySt + 0.12 * midWeight), 0.0, 1.0);
+                            float sc = (ySt > 0.001) ? (yTarget / ySt) : 1.0;
+                            c = clamp(c * sc, 0.0, 1.0);
+                        }
+                    }
+                    if (abs(uStyleColor) > 0.005) {
+                        float yC2 = luma(c);
+                        if (uStyleColor <= -0.95) {
+                            c = vec3(clamp(dot(c, vec3(0.38, 0.50, 0.12)), 0.0, 1.0));
+                        } else {
+                            vec3 hsvSt = rgb2hsv(clamp(c, 0.0, 1.0));
+                            float skinProt = (1.0 - smoothstep(0.045, 0.115, hsvSt.x)) * smoothstep(0.015, 0.035, hsvSt.x)
+                                           * smoothstep(0.14, 0.38, hsvSt.y) * smoothstep(0.18, 0.48, hsvSt.z);
+                            float satDelta = uStyleColor * mix(0.62, 0.18, skinProt);
+                            c = clamp(mix(vec3(yC2), c, clamp(1.0 + satDelta, 0.0, 1.75)), 0.0, 1.0);
+                        }
+                    }
+                }
+
+                float y0 = clamp(luma(c), 0.0, 1.0);
+                if (abs(uShadows) > 0.005) c += c * (uShadows * 0.70 * safePow(1.0 - y0, 2.2));
+                if (abs(uHighlights) > 0.005) c += (uHighlights * 0.35 * safePow(y0, 2.2));
+                if (abs(uTone) > 0.005) c = safePow3(clamp(c, 0.0, 1.0), vec3(pow(2.0, -uTone * 0.50)));
                 if (abs(uWarmth) > 0.005) {
                     c.r *= (1.0 + uWarmth * 0.10);
                     c.g *= (1.0 + uWarmth * 0.05);
@@ -787,24 +1040,41 @@ class CinemaGlEngine(
                 c = mix(vec3(y1), c, clamp(vibFactor * (1.0 + uSaturation), 0.0, 2.0));
                 c = clamp(c, 0.0, 1.0);
 
-                if (uPresetId > 0 && !isDirectLog && uPresetIntensity > 0.005) {
-                    vec3 styled = applyPreset(c, uPresetId);
-                    c = mix(c, styled, uPresetIntensity);
+                if (!isDirectLog && uPresetIntensity > 0.005) {
+                    if (uHasPresetLut == 1 && uPresetLutSize >= 2) {
+                        float pN = float(uPresetLutSize);
+                        vec3 pUv = (clamp(c, 0.0, 1.0) * (pN - 1.0) + 0.5) / pN;
+                        vec3 pCol = texture(uPresetLutTex, pUv).rgb;
+                        c = clamp(mix(c, pCol, clamp(uPresetIntensity, 0.0, 1.0)), 0.0, 1.0);
+                    } else if (uPresetId > 0) {
+                        vec3 styled = applyPreset(c, uPresetId);
+                        c = mix(c, styled, uPresetIntensity);
+                    }
                 }
 
                 if (uHasLut == 1 && uApplyLutThisPass == 1 && uLutIntensity > 0.005) {
-                    vec3 lutColor = texture(uLutTex, clamp(c, 0.0, 1.0)).rgb;
+                    float lN = float(max(uLutSize, 2));
+                    vec3 lUv = (clamp(c, 0.0, 1.0) * (lN - 1.0) + 0.5) / lN;
+                    vec3 lutColor = texture(uLutTex, lUv).rgb;
                     c = mix(c, lutColor, uLutIntensity);
                 }
 
                 if (uGrain > 0.005) {
-                    float noise = (hash12(vScreenUv * 720.0 + vec2(uTime * 17.3, uTime * 31.7)) - 0.5) * uGrain * 0.30;
+                    float yG = luma(c);
+                    float midBell = 0.25 + 0.75 * clamp(4.0 * yG * (1.0 - yG), 0.0, 1.0);
+                    vec2 gCoord = floor(vScreenUv * 640.0);
+                    float n1 = hash12(gCoord + vec2(uTime * 17.3, uTime * 31.7));
+                    float n2 = hash12(gCoord * 1.7 + vec2(uTime * 11.1, uTime * 47.9));
+                    float noise = ((n1 + n2) * 0.5 - 0.5) * uGrain * 0.22 * midBell;
                     c = clamp(c + vec3(noise), 0.0, 1.0);
                 }
                 if (uVignette > 0.005) {
-                    float dist = distance(vScreenUv, vec2(0.5));
-                    float vig = 1.0 - smoothstep(0.25, 0.85, dist * (1.0 + uVignette * 0.6));
-                    c *= mix(1.0, vig, uVignette);
+                    float vigAmt = clamp(uVignette, 0.0, 1.0);
+                    float ar = clamp(uAspectRatio, 0.5, 2.2);
+                    vec2 dv = (vScreenUv - vec2(0.5)) * vec2(ar >= 1.0 ? 1.0 : ar, ar >= 1.0 ? (1.0 / ar) : 1.0) * 2.0;
+                    float r2 = dot(dv, dv);
+                    float opticalFalloff = pow(clamp(1.0 - r2 * (0.28 + 0.24 * vigAmt), 0.14, 1.0), 1.85 + 0.85 * vigAmt);
+                    c *= mix(1.0, opticalFalloff, vigAmt);
                 }
 
                 if (uIsDisplayPass == 1) {
@@ -822,7 +1092,9 @@ class CinemaGlEngine(
                     }
                 }
 
-                fragColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+                bvec3 nonFinite = bvec3(isnan(c.r) || isinf(c.r), isnan(c.g) || isinf(c.g), isnan(c.b) || isinf(c.b));
+                c = mix(clamp(c, 0.0, 1.0), vec3(0.0), nonFinite);
+                fragColor = vec4(c, 1.0);
             }
         """
 
@@ -852,6 +1124,11 @@ class CinemaGlEngine(
     private var recordSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var recordLastPtsNs: Long = 0L
     private var recordLastSensorTsNs: Long = 0L
+    private var motionSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var motionW: Int = 960
+    private var motionH: Int = 720
+    private var motionLastFrameMs: Long = 0L
+    private var motionLastPtsNs: Long = 0L
 
     private var programOes = 0
     private var program2d = 0
@@ -870,13 +1147,28 @@ class CinemaGlEngine(
     private var rawOutH = 0
     private var lutTexId = 0
     private var hasLut = false
+    private var lutSize = 2
+    private var presetLutTexId = 0
+    private var hasPresetLut = false
+    private var presetLutSize = 2
+    @Volatile
+    private var pendingCustomLut: CustomLutInfo? = null
+    @Volatile
+    private var pendingPresetLut: CustomLutInfo? = null
     private var surfaceTexture: SurfaceTexture? = null
 
     private var analysisFbo = 0
     private var analysisTex = 0
-    private val analysisReadBuf = ByteBuffer.allocateDirect(ANALYSIS_W * ANALYSIS_H * 4).order(ByteOrder.nativeOrder())
-    private val analysisBytes = ByteArray(ANALYSIS_W * ANALYSIS_H * 4)
+    private val pboIds = IntArray(2)
+    private var pboIndex = 0
+    private var pboPrimed = false
+    private val analysisBytes = ByteArray(ANALYSIS_BYTES_LEN)
     private var lastAnalysisMs = 0L
+
+    private var postviewFbo = 0
+    private var postviewTex = 0
+    private val postviewReadBuf = ByteBuffer.allocateDirect(POSTVIEW_SIZE * POSTVIEW_SIZE * 4).order(ByteOrder.nativeOrder())
+    private val postviewFlipBuf = ByteArray(POSTVIEW_SIZE * POSTVIEW_SIZE * 4)
 
     private var displayW = 1080
     private var displayH = 1440
@@ -898,6 +1190,21 @@ class CinemaGlEngine(
 
     @Volatile
     private var histogramEnabled = false
+
+    @Volatile
+    private var sceneMetricsEnabled = false
+
+    @Volatile
+    private var sceneMetricsListener: ((SceneFrameMetrics) -> Unit)? = null
+
+    @Volatile
+    private var externalHardwareHistogramActive = false
+
+    @Volatile
+    private var mfLoupeZoom = 1.0f
+
+    @Volatile
+    private var outerFrameZoom = 1.0f
 
     @Volatile
     private var rawLiveMode = false
@@ -955,6 +1262,9 @@ class CinemaGlEngine(
         }
     }
 
+    @Volatile
+    private var sensorChromaDenoiseBoost: Float = 0f
+
     fun updateDisplaySize(width: Int, height: Int) {
         displayW = width.coerceAtLeast(1)
         displayH = height.coerceAtLeast(1)
@@ -971,6 +1281,26 @@ class CinemaGlEngine(
         rawLiveMode = enabled
     }
 
+    /**
+     * Synchronous barrier before closing rawVideoReader (fixes Cinema -> Video crash!):
+     * disables rawLiveMode and waits for any queued renderLiveRawFrame() on glHandler to finish
+     * reading and releasing its Image buffer BEFORE ImageReader.close() frees the native GraphicBuffer.
+     */
+    fun flushAndDisableRawLiveMode() {
+        rawLiveMode = false
+        val h = glHandler ?: return
+        if (!isRunning || Thread.currentThread() === glThread) return
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val posted = h.post { latch.countDown() }
+        if (posted) {
+            try { latch.await(400L, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
+        }
+    }
+
+    fun setSensorChromaDenoiseBoost(boost: Float) {
+        sensorChromaDenoiseBoost = boost.coerceIn(0f, 1f)
+    }
+
     fun setVideoMode(enabled: Boolean) {
         videoModeActive = enabled
     }
@@ -981,15 +1311,87 @@ class CinemaGlEngine(
 
     fun setHistogramEnabled(enabled: Boolean) {
         histogramEnabled = enabled
+        if (!enabled && !sceneMetricsEnabled) pboPrimed = false
+    }
+
+    fun setSceneFrameMetricsListener(enabled: Boolean, listener: ((SceneFrameMetrics) -> Unit)?) {
+        sceneMetricsEnabled = enabled && listener != null
+        sceneMetricsListener = listener
+        if (!histogramEnabled && !sceneMetricsEnabled) pboPrimed = false
+    }
+
+    fun setExternalHardwareHistogramActive(active: Boolean) {
+        externalHardwareHistogramActive = active
+        if (active) pboPrimed = false
+    }
+
+    fun setManualFocusLoupe(zoom: Float) {
+        mfLoupeZoom = zoom.coerceIn(1.0f, 4.0f)
+    }
+
+    fun setViewOutsideFrameZoom(zoom: Float) {
+        outerFrameZoom = zoom.coerceIn(1.0f, 4.0f)
+    }
+
+    fun captureInstantPostview(onReady: (Bitmap) -> Unit) {
+        val handler = glHandler
+        if (handler == null || !isRunning || programOes == 0 || postviewFbo == 0 || displaySurface == EGL14.EGL_NO_SURFACE) {
+            return
+        }
+        handler.post {
+            if (!isRunning || postviewFbo == 0 || displaySurface == EGL14.EGL_NO_SURFACE) return@post
+            try {
+                EGL14.eglMakeCurrent(eglDisplay, displaySurface, displaySurface, eglContext)
+                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, postviewFbo)
+                GLES30.glViewport(0, 0, POSTVIEW_SIZE, POSTVIEW_SIZE)
+                val cropZoom = if (!videoModeActive && outerFrameZoom > 1.04f) outerFrameZoom else 1.0f
+                drawQuad(
+                    program = programOes,
+                    texTarget = GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+                    texId = oesTexId,
+                    matrix = stMatrix,
+                    targetW = POSTVIEW_SIZE,
+                    targetH = POSTVIEW_SIZE,
+                    applyCenterCrop = true,
+                    isDisplayPass = false,
+                    applyLutPass = true,
+                    extraZoom = cropZoom,
+                )
+                postviewReadBuf.position(0)
+                GLES30.glReadPixels(
+                    0, 0, POSTVIEW_SIZE, POSTVIEW_SIZE,
+                    GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, postviewReadBuf
+                )
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+                // Flip vertically from GL bottom-left origin into upright Android Bitmap top-left origin (<0.1ms)
+                postviewReadBuf.position(0)
+                val rowBytes = POSTVIEW_SIZE * 4
+                for (row in 0 until POSTVIEW_SIZE) {
+                    val dstOffset = (POSTVIEW_SIZE - 1 - row) * rowBytes
+                    postviewReadBuf.get(postviewFlipBuf, dstOffset, rowBytes)
+                }
+                val bmp = Bitmap.createBitmap(POSTVIEW_SIZE, POSTVIEW_SIZE, Bitmap.Config.ARGB_8888)
+                bmp.copyPixelsFromBuffer(ByteBuffer.wrap(postviewFlipBuf))
+                onReady(bmp)
+            } catch (_: Throwable) {
+                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            }
+        }
     }
 
     fun currentGradeParams(): ColorGradeParams = gradeParams
 
     fun loadCustomLut(lut: CustomLutInfo?) {
+        pendingCustomLut = lut
         glHandler?.post {
+            if (!isRunning || eglDisplay == EGL14.EGL_NO_DISPLAY || displaySurface == EGL14.EGL_NO_SURFACE) return@post
+            EGL14.eglMakeCurrent(eglDisplay, displaySurface, displaySurface, eglContext)
             if (lut == null) {
                 hasLut = false
-                uploadIdentityDummyLut()
+                lutSize = 2
+                uploadIdentityDummyLut(lutTexId, GLES30.GL_TEXTURE1)
                 return@post
             }
             if (lutTexId == 0) {
@@ -997,25 +1399,87 @@ class CinemaGlEngine(
                 GLES30.glGenTextures(1, ids, 0)
                 lutTexId = ids[0]
             }
-            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-            GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
-            GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
-            GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0)
-            GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
-
-            val buf = ByteBuffer.allocateDirect(lut.rgbBytes.size).order(ByteOrder.nativeOrder())
-            buf.put(lut.rgbBytes)
-            buf.position(0)
-            GLES30.glTexImage3D(
-                GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB8,
-                lut.size, lut.size, lut.size, 0,
-                GLES30.GL_RGB, GLES30.GL_UNSIGNED_BYTE, buf
-            )
+            upload3dLutTexture(lutTexId, GLES30.GL_TEXTURE1, lut)
+            lutSize = lut.size
             hasLut = true
+        }
+    }
+
+    fun loadPresetLut(lut: CustomLutInfo?) {
+        pendingPresetLut = lut
+        glHandler?.post {
+            if (!isRunning || eglDisplay == EGL14.EGL_NO_DISPLAY || displaySurface == EGL14.EGL_NO_SURFACE) return@post
+            EGL14.eglMakeCurrent(eglDisplay, displaySurface, displaySurface, eglContext)
+            if (lut == null) {
+                hasPresetLut = false
+                presetLutSize = 2
+                uploadIdentityDummyLut(presetLutTexId, GLES30.GL_TEXTURE3)
+                return@post
+            }
+            if (presetLutTexId == 0) {
+                val ids = IntArray(1)
+                GLES30.glGenTextures(1, ids, 0)
+                presetLutTexId = ids[0]
+            }
+            upload3dLutTexture(presetLutTexId, GLES30.GL_TEXTURE3, lut)
+            presetLutSize = lut.size
+            hasPresetLut = true
+        }
+    }
+
+    private fun upload3dLutTexture(texId: Int, texUnit: Int, lut: CustomLutInfo) {
+        GLES30.glActiveTexture(texUnit)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, texId)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_R, GLES30.GL_CLAMP_TO_EDGE)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ROW_LENGTH, 0)
+        GLES30.glPixelStorei(GLES30.GL_UNPACK_ALIGNMENT, 1)
+
+        val buf = ByteBuffer.allocateDirect(lut.rgbBytes.size).order(ByteOrder.nativeOrder())
+        buf.put(lut.rgbBytes)
+        buf.position(0)
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D, 0, GLES30.GL_RGB8,
+            lut.size, lut.size, lut.size, 0,
+            GLES30.GL_RGB, GLES30.GL_UNSIGNED_BYTE, buf
+        )
+    }
+
+    fun attachMotionPhotoSurface(surface: Surface, width: Int, height: Int) {
+        glHandler?.post {
+            detachMotionPhotoSurfaceInternal()
+            motionW = width.coerceAtLeast(64)
+            motionH = height.coerceAtLeast(64)
+            motionLastFrameMs = 0L
+            motionLastPtsNs = 0L
+            val cfg = eglConfig ?: return@post
+            if (eglDisplay != EGL14.EGL_NO_DISPLAY && surface.isValid) {
+                motionSurface = EGL14.eglCreateWindowSurface(
+                    eglDisplay, cfg, surface, intArrayOf(EGL14.EGL_NONE), 0
+                )
+            }
+        }
+    }
+
+    fun detachMotionPhotoSurface() {
+        val h = glHandler ?: return
+        if (Thread.currentThread() === glThread) {
+            detachMotionPhotoSurfaceInternal()
+            return
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        val posted = h.post {
+            try {
+                detachMotionPhotoSurfaceInternal()
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (posted) {
+            try { latch.await(300L, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) {}
         }
     }
 
@@ -1117,6 +1581,9 @@ class CinemaGlEngine(
         handler.post {
             var uploaded = false
             try {
+                if (!rawLiveMode || !isRunning || displaySurface == EGL14.EGL_NO_SURFACE || programRaw == 0) {
+                    return@post
+                }
                 EGL14.eglMakeCurrent(eglDisplay, displaySurface, displaySurface, eglContext)
                 uploadRawTexture(rawBytes, rawW, rawH, rowStridePixels)
                 uploadLscTexture(lensShading)
@@ -1166,28 +1633,22 @@ class CinemaGlEngine(
                 }
 
                 val now = System.currentTimeMillis()
-                if (histogramEnabled && now - lastAnalysisMs >= 350L) {
+                if (histogramEnabled && !externalHardwareHistogramActive && now - lastAnalysisMs >= 320L) {
                     lastAnalysisMs = now
-                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, analysisFbo)
-                    GLES30.glViewport(0, 0, ANALYSIS_W, ANALYSIS_H)
-                    if (recordSurface != EGL14.EGL_NO_SURFACE && rawOutTex != 0 && programBlit != 0) {
-                        drawBlitQuad(rawOutTex, recordW, recordH, ANALYSIS_W, ANALYSIS_H)
-                    } else {
-                        drawRawQuad(
-                            rawW = rawW, rawH = rawH, cfaPattern = cfaPattern,
-                            blackLevel = blackLevel, whiteLevel = whiteLevel, rawGain = rawGain, awbGains = awbGains,
-                            ccmMatrix = ccmColumnMajor,
-                            sensorRotation = sensorRotation, mirrorX = mirrorX, zoomRatio = zoomRatio,
-                            flipOutputY = true, targetW = ANALYSIS_W, targetH = ANALYSIS_H,
-                            highQualityInterp = false, isDisplayPass = false, applyLutPass = true,
-                        )
+                    dispatchAsyncPboHistogram {
+                        if (recordSurface != EGL14.EGL_NO_SURFACE && rawOutTex != 0 && programBlit != 0) {
+                            drawBlitQuad(rawOutTex, recordW, recordH, ANALYSIS_W, ANALYSIS_H)
+                        } else {
+                            drawRawQuad(
+                                rawW = rawW, rawH = rawH, cfaPattern = cfaPattern,
+                                blackLevel = blackLevel, whiteLevel = whiteLevel, rawGain = rawGain, awbGains = awbGains,
+                                ccmMatrix = ccmColumnMajor,
+                                sensorRotation = sensorRotation, mirrorX = mirrorX, zoomRatio = zoomRatio,
+                                flipOutputY = true, targetW = ANALYSIS_W, targetH = ANALYSIS_H,
+                                highQualityInterp = false, isDisplayPass = false, applyLutPass = true,
+                            )
+                        }
                     }
-                    analysisReadBuf.position(0)
-                    GLES30.glReadPixels(0, 0, ANALYSIS_W, ANALYSIS_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, analysisReadBuf)
-                    analysisReadBuf.position(0)
-                    analysisReadBuf.get(analysisBytes)
-                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-                    computeHistogram(analysisBytes)
                 }
             } catch (e: Throwable) {
                 Log.e(TAG, "RAW live frame render error", e)
@@ -1355,12 +1816,14 @@ class CinemaGlEngine(
         programRaw = compileProgram(RAW_VERTEX_SHADER, buildRawFragmentShader())
         programBlit = compileProgram(RAW_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)
 
-        val texIds = IntArray(4)
-        GLES30.glGenTextures(4, texIds, 0)
+        val texIds = IntArray(6)
+        GLES30.glGenTextures(6, texIds, 0)
         oesTexId = texIds[0]
         analysisTex = texIds[1]
         lutTexId = texIds[2]
         rawTexId = texIds[3]
+        postviewTex = texIds[4]
+        presetLutTexId = texIds[5]
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
@@ -1375,7 +1838,26 @@ class CinemaGlEngine(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
-        uploadIdentityDummyLut()
+        val initUserLut = pendingCustomLut
+        if (initUserLut != null) {
+            upload3dLutTexture(lutTexId, GLES30.GL_TEXTURE1, initUserLut)
+            lutSize = initUserLut.size
+            hasLut = true
+        } else {
+            lutSize = 2
+            hasLut = false
+            uploadIdentityDummyLut(lutTexId, GLES30.GL_TEXTURE1)
+        }
+        val initPresetLut = pendingPresetLut
+        if (initPresetLut != null) {
+            upload3dLutTexture(presetLutTexId, GLES30.GL_TEXTURE3, initPresetLut)
+            presetLutSize = initPresetLut.size
+            hasPresetLut = true
+        } else {
+            presetLutSize = 2
+            hasPresetLut = false
+            uploadIdentityDummyLut(presetLutTexId, GLES30.GL_TEXTURE3)
+        }
         uploadLscTexture(RawBurstMerger.LensShadingData.IDENTITY)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
@@ -1384,23 +1866,41 @@ class CinemaGlEngine(
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
 
-        val fbos = IntArray(1)
-        GLES30.glGenFramebuffers(1, fbos, 0)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, postviewTex)
+        GLES30.glTexImage2D(GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA, POSTVIEW_SIZE, POSTVIEW_SIZE, 0, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+
+        val fbos = IntArray(2)
+        GLES30.glGenFramebuffers(2, fbos, 0)
         analysisFbo = fbos[0]
+        postviewFbo = fbos[1]
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, analysisFbo)
         GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, analysisTex, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, postviewFbo)
+        GLES30.glFramebufferTexture2D(GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0, GLES30.GL_TEXTURE_2D, postviewTex, 0)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        // Double-buffered GLES3 Pixel Buffer Objects for zero-stall async histogram & scene metrics readback
+        GLES30.glGenBuffers(2, pboIds, 0)
+        for (id in pboIds) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, id)
+            GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, ANALYSIS_BYTES_LEN, null, GLES30.GL_STREAM_READ)
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        pboIndex = 0
+        pboPrimed = false
     }
 
-    private fun uploadIdentityDummyLut() {
-        if (lutTexId == 0) return
+    private fun uploadIdentityDummyLut(texId: Int, texUnit: Int) {
+        if (texId == 0) return
         val identity2 = byteArrayOf(
             0, 0, 0, -1, 0, 0, 0, -1, 0, -1, -1, 0,
             0, 0, -1, -1, 0, -1, 0, -1, -1, -1, -1, -1
         )
         val buf = ByteBuffer.allocateDirect(identity2.size).order(ByteOrder.nativeOrder()).apply { put(identity2); position(0) }
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
+        GLES30.glActiveTexture(texUnit)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, texId)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_3D, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
@@ -1436,23 +1936,80 @@ class CinemaGlEngine(
                 EGLExt.eglPresentationTimeANDROID(eglDisplay, recordSurface, computeRecorderPtsNs(tsNs))
                 EGL14.eglSwapBuffers(eglDisplay, recordSurface)
                 EGL14.eglMakeCurrent(eglDisplay, displaySurface, displaySurface, eglContext)
+            } else if (motionSurface != EGL14.EGL_NO_SURFACE && !videoModeActive) {
+                // Throttled 24fps circular Motion Photo feed (zero interference with 60fps display)
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - motionLastFrameMs >= 40L) {
+                    motionLastFrameMs = nowMs
+                    val nowNs = System.nanoTime()
+                    val ptsNs = if (motionLastPtsNs == 0L) nowNs else max(nowNs, motionLastPtsNs + 33_000_000L)
+                    motionLastPtsNs = ptsNs
+                    EGL14.eglMakeCurrent(eglDisplay, motionSurface, motionSurface, eglContext)
+                    GLES30.glViewport(0, 0, motionW, motionH)
+                    drawQuad(programOes, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId, stMatrix, motionW, motionH, true, false, true)
+                    EGLExt.eglPresentationTimeANDROID(eglDisplay, motionSurface, ptsNs)
+                    EGL14.eglSwapBuffers(eglDisplay, motionSurface)
+                    EGL14.eglMakeCurrent(eglDisplay, displaySurface, displaySurface, eglContext)
+                }
             }
 
             val now = System.currentTimeMillis()
-            if (histogramEnabled && now - lastAnalysisMs >= 280L) {
+            val needPbo = (histogramEnabled && !externalHardwareHistogramActive) || sceneMetricsEnabled
+            val intervalMs = if (histogramEnabled) 260L else 480L
+            if (needPbo && now - lastAnalysisMs >= intervalMs) {
                 lastAnalysisMs = now
-                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, analysisFbo)
-                GLES30.glViewport(0, 0, ANALYSIS_W, ANALYSIS_H)
-                drawQuad(programOes, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId, stMatrix, ANALYSIS_W, ANALYSIS_H, true, false, true)
-                analysisReadBuf.position(0)
-                GLES30.glReadPixels(0, 0, ANALYSIS_W, ANALYSIS_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, analysisReadBuf)
-                analysisReadBuf.position(0)
-                analysisReadBuf.get(analysisBytes)
-                GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
-                computeHistogram(analysisBytes)
+                dispatchAsyncPboHistogram {
+                    drawQuad(programOes, GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId, stMatrix, ANALYSIS_W, ANALYSIS_H, true, false, true)
+                }
             }
         } catch (e: Throwable) {
             Log.e(TAG, "Frame render error", e)
+        }
+    }
+
+    /**
+     * Non-blocking double-buffered GLES3 PBO readback: kicks DMA pack into PBO[writeIdx] and reads
+     * the already-settled PBO[readIdx] from the previous tick — ZERO glFinish / Mali-G720 stall!
+     */
+    private fun dispatchAsyncPboHistogram(renderIntoAnalysisFbo: () -> Unit) {
+        if (analysisFbo == 0 || pboIds[0] == 0 || pboIds[1] == 0) return
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, analysisFbo)
+        GLES30.glViewport(0, 0, ANALYSIS_W, ANALYSIS_H)
+        renderIntoAnalysisFbo()
+
+        val writeIdx = pboIndex
+        val readIdx = 1 - pboIndex
+        pboIndex = readIdx
+
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[writeIdx])
+        GLES30.glReadPixels(0, 0, ANALYSIS_W, ANALYSIS_H, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, 0)
+
+        var readyToCompute = false
+        if (pboPrimed) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[readIdx])
+            val mapped = GLES30.glMapBufferRange(
+                GLES30.GL_PIXEL_PACK_BUFFER,
+                0,
+                ANALYSIS_BYTES_LEN,
+                GLES30.GL_MAP_READ_BIT
+            ) as? ByteBuffer
+            if (mapped != null) {
+                try {
+                    mapped.position(0)
+                    mapped.get(analysisBytes, 0, ANALYSIS_BYTES_LEN)
+                    readyToCompute = true
+                } finally {
+                    GLES30.glUnmapBuffer(GLES30.GL_PIXEL_PACK_BUFFER)
+                }
+            }
+        } else {
+            pboPrimed = true
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+        if (readyToCompute) {
+            computeHistogram(analysisBytes)
         }
     }
 
@@ -1460,18 +2017,100 @@ class CinemaGlEngine(
         val counts = IntArray(32)
         val total = ANALYSIS_W * ANALYSIS_H
         var clipped = 0
-        for (i in 0 until total) {
-            val base = i * 4
-            val r = (rgba[base].toInt() and 0xFF)
-            val g = (rgba[base + 1].toInt() and 0xFF)
-            val b = (rgba[base + 2].toInt() and 0xFF)
-            val y = (0.2126f * r + 0.7152f * g + 0.0722f * b).toInt().coerceIn(0, 255)
-            counts[y ushr 3]++
-            if (y >= 246) clipped++
+        val wantScene = sceneMetricsEnabled && sceneMetricsListener != null
+
+        var sumLuma = 0f
+        var darkCount = 0
+        var brightCount = 0
+        var greenCount = 0
+        var warmFoodCount = 0
+        var skyTopCount = 0
+        var topPixels = 0
+        var waterBottomCount = 0
+        var bottomPixels = 0
+        var whitePaperCount = 0
+        var centerBrightCount = 0
+        var centerPixels = 0
+        var vividSparksCount = 0
+        var highContrastEdges = 0
+
+        for (py in 0 until ANALYSIS_H) {
+            // Note: GL bottom-left origin -> py >= ANALYSIS_H * 0.58 is top of display!
+            val isTop = py >= (ANALYSIS_H * 58 / 100)
+            val isBottom = py <= (ANALYSIS_H * 42 / 100)
+            val isCenterY = py in (ANALYSIS_H * 30 / 100)..(ANALYSIS_H * 70 / 100)
+            var prevY = -1
+            for (px in 0 until ANALYSIS_W) {
+                val idx = py * ANALYSIS_W + px
+                val base = idx * 4
+                val r = (rgba[base].toInt() and 0xFF)
+                val g = (rgba[base + 1].toInt() and 0xFF)
+                val b = (rgba[base + 2].toInt() and 0xFF)
+                val y = (0.2126f * r + 0.7152f * g + 0.0722f * b).toInt().coerceIn(0, 255)
+                counts[y ushr 3]++
+                if (y >= 246) clipped++
+
+                if (wantScene) {
+                    sumLuma += y / 255f
+                    if (y < 36) darkCount++
+                    if (y > 210) brightCount++
+
+                    val maxC = max(r, max(g, b))
+                    val minC = kotlin.math.min(r, kotlin.math.min(g, b))
+                    val span = maxC - minC
+
+                    // Natural foliage green
+                    if (g > r + 14 && g > b + 16 && y in 30..215 && span > 20) greenCount++
+                    // Warm appetizing food tones (amber/golden/reddish/orange)
+                    if (r > b + 36 && r > 90 && g in (b + 10)..(r + 12) && span > 32) warmFoodCount++
+                    // White paper / bright neutral document background
+                    if (y > 165 && span < 24) whitePaperCount++
+                    // Vivid colorful bright sparks (fireworks in dark sky)
+                    if (y > 150 && span > 75) vividSparksCount++
+
+                    if (isTop) {
+                        topPixels++
+                        if (b > r + 18 && b > 95 && y > 75) skyTopCount++
+                    }
+                    if (isBottom) {
+                        bottomPixels++
+                        if (b > r + 12 && g > r + 6 && y in 45..220) waterBottomCount++
+                    }
+                    if (isCenterY && px in (ANALYSIS_W * 30 / 100)..(ANALYSIS_W * 70 / 100)) {
+                        centerPixels++
+                        if (y > 185) centerBrightCount++
+                    }
+                    if (prevY >= 0 && kotlin.math.abs(y - prevY) > 60) {
+                        highContrastEdges++
+                    }
+                    prevY = y
+                }
+            }
         }
-        val maxC = counts.maxOrNull()?.coerceAtLeast(1) ?: 1
-        val norm = FloatArray(32) { idx -> counts[idx].toFloat() / maxC.toFloat() }
-        onHistogramReady(norm, (clipped * 100f) / total)
+        if (histogramEnabled && !externalHardwareHistogramActive) {
+            val maxC = counts.maxOrNull()?.coerceAtLeast(1) ?: 1
+            val norm = FloatArray(32) { idx -> counts[idx].toFloat() / maxC.toFloat() }
+            onHistogramReady(norm, (clipped * 100f) / total)
+        }
+        if (wantScene) {
+            val fTot = total.toFloat().coerceAtLeast(1f)
+            sceneMetricsListener?.invoke(
+                SceneFrameMetrics(
+                    avgLuma = sumLuma / fTot,
+                    darkRatio = darkCount / fTot,
+                    brightRatio = brightCount / fTot,
+                    clippedRatio = clipped / fTot,
+                    greenFoliageRatio = greenCount / fTot,
+                    warmFoodRatio = warmFoodCount / fTot,
+                    skyBlueTopRatio = skyTopCount / topPixels.toFloat().coerceAtLeast(1f),
+                    waterCyanBottomRatio = waterBottomCount / bottomPixels.toFloat().coerceAtLeast(1f),
+                    whitePaperRatio = whitePaperCount / fTot,
+                    centerBrightSpotRatio = centerBrightCount / centerPixels.toFloat().coerceAtLeast(1f),
+                    vividNightSparksRatio = vividSparksCount / fTot,
+                    highContrastTextRatio = highContrastEdges / fTot,
+                )
+            )
+        }
     }
 
     private fun renderBitmapOffscreen(src: Bitmap): Bitmap {
@@ -1497,6 +2136,7 @@ class CinemaGlEngine(
 
         try {
             while (GLES30.glGetError() != GLES30.GL_NO_ERROR) {}
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
             GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
             GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, srcTex)
             GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
@@ -1598,7 +2238,7 @@ class CinemaGlEngine(
         }
         GLES30.glUniform1i(GLES30.glGetUniformLocation(prog, "uHighQualityInterp"), interpMode)
 
-        bindCommonGradeUniforms(prog, p, isDisplayPass, applyLutPass)
+        bindCommonGradeUniforms(prog, p, targetW, targetH, isDisplayPass, applyLutPass)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rawTexId)
@@ -1611,6 +2251,10 @@ class CinemaGlEngine(
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, lscTexId)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(prog, "uLscTex"), 2)
+
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, presetLutTexId)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(prog, "uPresetLutTex"), 3)
 
         emitQuad()
     }
@@ -1625,10 +2269,12 @@ class CinemaGlEngine(
         applyCenterCrop: Boolean,
         isDisplayPass: Boolean,
         applyLutPass: Boolean,
+        extraZoom: Float = 1.0f,
     ) {
         GLES30.glUseProgram(program)
         val p = gradeParams
 
+        val z = extraZoom.coerceAtLeast(1.0f)
         val cropScaleX: Float
         val cropScaleY: Float
         if (applyCenterCrop) {
@@ -1637,12 +2283,12 @@ class CinemaGlEngine(
             val srcAspect = srcDisplayW / max(1f, srcDisplayH)
             val dstAspect = targetW.toFloat() / max(1f, targetH.toFloat())
             if (dstAspect > srcAspect) {
-                cropScaleX = 1f; cropScaleY = srcAspect / dstAspect
+                cropScaleX = 1f / z; cropScaleY = (srcAspect / dstAspect) / z
             } else {
-                cropScaleX = dstAspect / srcAspect; cropScaleY = 1f
+                cropScaleX = (dstAspect / srcAspect) / z; cropScaleY = 1f / z
             }
         } else {
-            cropScaleX = 1f; cropScaleY = 1f
+            cropScaleX = 1f / z; cropScaleY = 1f / z
         }
 
         GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(program, "uStMatrix"), 1, false, matrix, 0)
@@ -1650,7 +2296,7 @@ class CinemaGlEngine(
         GLES30.glUniform2f(GLES30.glGetUniformLocation(program, "uCropOffset"), 0f, 0f)
         GLES30.glUniform2f(GLES30.glGetUniformLocation(program, "uTexelSize"), 1f / max(1, targetW), 1f / max(1, targetH))
 
-        bindCommonGradeUniforms(program, p, isDisplayPass, applyLutPass)
+        bindCommonGradeUniforms(program, p, targetW, targetH, isDisplayPass, applyLutPass)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(texTarget, texId)
@@ -1660,16 +2306,37 @@ class CinemaGlEngine(
         GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, lutTexId)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uLutTex"), 1)
 
+        GLES30.glActiveTexture(GLES30.GL_TEXTURE3)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_3D, presetLutTexId)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uPresetLutTex"), 3)
+
         emitQuad()
     }
 
-    private fun bindCommonGradeUniforms(program: Int, p: ColorGradeParams, isDisplayPass: Boolean, applyLutPass: Boolean) {
+    private fun bindCommonGradeUniforms(
+        program: Int,
+        p: ColorGradeParams,
+        targetW: Int,
+        targetH: Int,
+        isDisplayPass: Boolean,
+        applyLutPass: Boolean,
+    ) {
         val useVideoNatural = videoModeActive && p.videoNaturalProfile && p.preset == ColorPreset.NATURAL
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uPresetId"), p.preset.shaderId)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uPresetIntensity"), p.presetIntensity)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uVideoNaturalMode"), if (useVideoNatural) 1 else 0)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uSkinGuard"), if (p.skinToneGuard) 1 else 0)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uStyleTone"), p.styleTone)
+        GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uStyleColor"), p.styleColor)
+        val halLoc = GLES30.glGetUniformLocation(program, "uHalation")
+        if (halLoc >= 0) GLES30.glUniform1f(halLoc, p.halation)
+        val skLoc = GLES30.glGetUniformLocation(program, "uSkinSmooth")
+        if (skLoc >= 0) GLES30.glUniform1f(skLoc, p.skinSmoothFallback)
+        val arLoc = GLES30.glGetUniformLocation(program, "uAspectRatio")
+        if (arLoc >= 0) GLES30.glUniform1f(arLoc, targetW.toFloat() / max(1, targetH).toFloat())
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uDenoise"), p.denoise)
+        val chDenLoc = GLES30.glGetUniformLocation(program, "uChromaDenoiseBoost")
+        if (chDenLoc >= 0) GLES30.glUniform1f(chDenLoc, sensorChromaDenoiseBoost)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uSharpness"), p.sharpness)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uTone"), p.tone)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uWarmth"), p.warmth)
@@ -1687,9 +2354,21 @@ class CinemaGlEngine(
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uZebraThreshold"), p.zebraLevel.threshold)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uFalseColor"), if (p.falseColor) 1 else 0)
 
+        val loupeLoc = GLES30.glGetUniformLocation(program, "uLoupeZoom")
+        if (loupeLoc >= 0) {
+            GLES30.glUniform1f(loupeLoc, if (isDisplayPass) mfLoupeZoom else 1.0f)
+        }
+        val outerLoc = GLES30.glGetUniformLocation(program, "uOuterFrameZoom")
+        if (outerLoc >= 0) {
+            GLES30.glUniform1f(outerLoc, if (isDisplayPass && !videoModeActive) outerFrameZoom else 1.0f)
+        }
+
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uHasLut"), if (hasLut) 1 else 0)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uLutSize"), lutSize)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uApplyLutThisPass"), if (applyLutPass) 1 else 0)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uLutIntensity"), p.lutIntensity)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uHasPresetLut"), if (hasPresetLut && p.preset.assetLutPath != null) 1 else 0)
+        GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uPresetLutSize"), presetLutSize)
     }
 
     private fun emitQuad() {
@@ -1750,8 +2429,19 @@ class CinemaGlEngine(
         recordLastSensorTsNs = 0L
     }
 
+    private fun detachMotionPhotoSurfaceInternal() {
+        if (motionSurface != EGL14.EGL_NO_SURFACE && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            EGL14.eglMakeCurrent(eglDisplay, displaySurface, displaySurface, eglContext)
+            EGL14.eglDestroySurface(eglDisplay, motionSurface)
+        }
+        motionSurface = EGL14.EGL_NO_SURFACE
+        motionLastFrameMs = 0L
+        motionLastPtsNs = 0L
+    }
+
     private fun releaseInternal() {
         detachRecordingSurfaceInternal()
+        detachMotionPhotoSurfaceInternal()
         try { surfaceTexture?.release() } catch (_: Throwable) {}
         surfaceTexture = null
         if (programOes != 0) GLES30.glDeleteProgram(programOes)
@@ -1759,17 +2449,25 @@ class CinemaGlEngine(
         if (programRaw != 0) GLES30.glDeleteProgram(programRaw)
         if (programBlit != 0) GLES30.glDeleteProgram(programBlit)
         if (analysisFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(analysisFbo), 0)
+        if (postviewFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(postviewFbo), 0)
         if (rawOutFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(rawOutFbo), 0)
+        if (pboIds[0] != 0 || pboIds[1] != 0) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+            GLES30.glDeleteBuffers(2, pboIds, 0)
+        }
         if (oesTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(oesTexId), 0)
         if (rawTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(rawTexId), 0)
         if (lscTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(lscTexId), 0)
         if (rawOutTex != 0) GLES30.glDeleteTextures(1, intArrayOf(rawOutTex), 0)
         if (analysisTex != 0) GLES30.glDeleteTextures(1, intArrayOf(analysisTex), 0)
+        if (postviewTex != 0) GLES30.glDeleteTextures(1, intArrayOf(postviewTex), 0)
         if (lutTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(lutTexId), 0)
+        if (presetLutTexId != 0) GLES30.glDeleteTextures(1, intArrayOf(presetLutTexId), 0)
         programOes = 0; program2d = 0; programRaw = 0; programBlit = 0
         oesTexId = 0; rawTexId = 0; rawTexW = 0; rawTexH = 0; lscTexId = 0; lscW = 1; lscH = 1
         rawOutFbo = 0; rawOutTex = 0; rawOutW = 0; rawOutH = 0
-        analysisTex = 0; lutTexId = 0
+        analysisFbo = 0; analysisTex = 0; postviewFbo = 0; postviewTex = 0; lutTexId = 0; presetLutTexId = 0
+        pboIds[0] = 0; pboIds[1] = 0; pboPrimed = false
         if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
             EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             if (displaySurface != EGL14.EGL_NO_SURFACE) EGL14.eglDestroySurface(eglDisplay, displaySurface)

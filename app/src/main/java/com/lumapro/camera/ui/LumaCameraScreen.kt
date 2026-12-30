@@ -13,7 +13,6 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
@@ -34,12 +33,14 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,11 +53,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -67,6 +70,7 @@ import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
+import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Movie
@@ -75,7 +79,6 @@ import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -88,6 +91,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -95,10 +99,10 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
@@ -109,55 +113,66 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import com.lumapro.camera.model.AntibandingMode
 import com.lumapro.camera.model.AspectRatioMode
 import com.lumapro.camera.model.CameraMode
+import com.lumapro.camera.model.CaptureStage
 import com.lumapro.camera.model.ColorPreset
 import com.lumapro.camera.model.FilterCategory
 import com.lumapro.camera.model.FormatUtils
+import com.lumapro.camera.model.GridStyle
+import com.lumapro.camera.model.HdrMode
+import com.lumapro.camera.model.LongExposureDuration
 import com.lumapro.camera.model.ManualCameraControls
+import com.lumapro.camera.model.NightModeSetting
 import com.lumapro.camera.model.PhotoCaptureFormat
+import com.lumapro.camera.model.PhotographicStylePalette
 import com.lumapro.camera.model.ShutterAngle
 import com.lumapro.camera.model.TimerMode
+import com.lumapro.camera.model.TopBarTool
 import com.lumapro.camera.model.VideoBitrate
 import com.lumapro.camera.model.VideoEncoderType
 import com.lumapro.camera.model.VideoFps
 import com.lumapro.camera.model.VideoPipelineMode
 import com.lumapro.camera.model.VideoQualityPreset
+import com.lumapro.camera.model.VolumeKeyAction
 import com.lumapro.camera.model.ZebraLevel
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-// Apple iOS 18 Pro Camera HIG Palette
+// Flagship Liquid Glass & iOS 18 Pro Palette
 private val OledBlack = Color(0xFF000000)
-private val GlassPill = Color(0xB81C1C1E)
-private val GlassDark = Color(0xCC141416)
-private val SheetBg = Color(0xF5161618)
-private val CardBg = Color(0xFF242426)
+private val GlassPill = Color(0xB818181C)
+private val GlassDark = Color(0xD2141418)
+private val SheetBg = Color(0xF2151519)
+private val CardBg = Color(0xFF222226)
 private val IosYellow = Color(0xFFFFD60A)
 private val IosYellowSoft = Color(0x2EFFD60A)
 private val IosRed = Color(0xFFFF3B30)
 private val IosGreen = Color(0xFF30D158)
 private val TextMain = Color(0xFFFFFFFF)
-private val TextMuted = Color(0xFF8E8E93)
-private val DividerLine = Color(0x28FFFFFF)
+private val TextMuted = Color(0xFF94949B)
+private val DividerLine = Color(0x2BFFFFFF)
 
 private enum class SheetTab(val labelAr: String, val icon: ImageVector) {
     FILTERS("فلاتر", Icons.Rounded.AutoAwesome),
@@ -224,31 +239,46 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
         if (!state.mode.isVideo) videoColorStripOpen = false
     }
 
-    // iOS Focus Reticle + EV Sun state
+    // Smooth icon counter-rotation when user tilts phone to landscape (zero Activity reload!)
+    val iconRotDeg by animateFloatAsState(
+        targetValue = when (state.deviceOrientationDeg) {
+            90 -> -90f
+            270 -> 90f
+            180 -> 180f
+            else -> 0f
+        },
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMediumLow),
+        label = "orientationIconRot"
+    )
+
+    // Physical LTR Focus Reticle + Decoupled AE Metering Dot + AE/AF Lock state
     var focusTapPos by remember { mutableStateOf<Offset?>(null) }
+    var aeMeterPos by remember { mutableStateOf<Offset?>(null) }
     var focusTapId by remember { mutableIntStateOf(0) }
     var evDragging by remember { mutableStateOf(false) }
-    LaunchedEffect(focusTapId, evDragging) {
-        if (focusTapPos != null && !evDragging) {
-            delay(2400L)
+
+    LaunchedEffect(focusTapId, evDragging, state.controls.aeAfLocked, aeMeterPos) {
+        if (focusTapPos != null && !evDragging && !state.controls.aeAfLocked) {
+            delay(if (aeMeterPos != null) 4200L else 2600L)
             focusTapPos = null
+            aeMeterPos = null
         }
     }
 
-    // Crisp iOS Shutter Blink Animation
-    val shutterBlinkAlpha = remember { Animatable(0f) }
+    // Subtle Liquid-Glass Shutter Rim Pulse (ZERO black screen! Viewfinder stays 100% live!)
+    val shutterPulseAlpha = remember { Animatable(0f) }
     LaunchedEffect(state.shutterFlashTick) {
         if (state.shutterFlashTick > 0L) {
-            shutterBlinkAlpha.snapTo(0.82f)
-            shutterBlinkAlpha.animateTo(0f, animationSpec = tween(150, easing = FastOutSlowInEasing))
+            shutterPulseAlpha.snapTo(0.16f)
+            shutterPulseAlpha.animateTo(0f, animationSpec = tween(90, easing = FastOutSlowInEasing))
         }
     }
 
-    // Gallery thumbnail spring pop when new media is saved
+    // Instant Postview & Saved Media Spring Pop Animation on Gallery Thumbnail
     val thumbScale = remember { Animatable(1f) }
-    LaunchedEffect(state.lastSavedUri) {
-        if (state.lastSavedUri != null) {
-            thumbScale.snapTo(1.22f)
+    LaunchedEffect(state.postviewPopTick, state.lastSavedUri) {
+        if (state.postviewPopTick > 0L || state.lastSavedUri != null) {
+            thumbScale.snapTo(1.24f)
             thumbScale.animateTo(1f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium))
         }
     }
@@ -267,21 +297,26 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // 1. iOS 18 Pro Top Bar (Flash · HDR+/Video Look · AWB · F · Live Pill · Timer · Settings)
+        // 1. Customizable Flagship Liquid Glass Top Bar
         IosTopBar(
             state = state,
+            iconRotationDeg = iconRotDeg,
             videoColorStripOpen = videoColorStripOpen,
             onToggleFlash = {
                 viewModel.playUiTap()
                 viewModel.updateControls { it.copy(flashTorch = !it.flashTorch) }
             },
             onToggleHdrPlus = { viewModel.toggleHdrPlus() },
+            onToggleUltraHdr = { viewModel.toggleUltraHdr() },
+            onToggleMotionPhoto = { viewModel.toggleMotionPhoto() },
             onToggleVideoColorStrip = {
                 viewModel.playUiTap()
                 videoColorStripOpen = !videoColorStripOpen
             },
             onToggleAwb = { viewModel.toggleAwb() },
             onToggleFocus = { viewModel.toggleFocusMode() },
+            onToggleZsl = { viewModel.toggleZslPreBuffer() },
+            onCycleGrid = { viewModel.cycleGridStyle() },
             onCycleTimer = { viewModel.cycleTimerMode() },
             onTapFormat = {
                 viewModel.playUiTap()
@@ -298,7 +333,7 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
             }
         )
 
-        // Optional Blackmagic Audio / Timecode Bar (minimal)
+        // Optional Blackmagic Audio / Timecode Bar
         AnimatedVisibility(
             visible = state.controls.showBlackmagicBar || state.isRecording,
             enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
@@ -307,189 +342,295 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
             CleanBlackmagicBar(state = state)
         }
 
-        // 2. Clean Framed iOS Viewfinder Stage
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(OledBlack)
-                .padding(horizontal = 4.dp, vertical = 2.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            val ratio = state.aspectRatio
-            val displayAspect = when (ratio) {
-                AspectRatioMode.RATIO_4_3 -> 3f / 4f
-                AspectRatioMode.RATIO_16_9 -> 9f / 16f
-                AspectRatioMode.RATIO_9_16 -> 9f / 16f
-                AspectRatioMode.RATIO_239_1 -> 100f / 165f
-                AspectRatioMode.RATIO_1_1 -> 1f
-            }
-
-            var vfWidth by remember { mutableFloatStateOf(1f) }
-            var vfHeight by remember { mutableFloatStateOf(1f) }
-
+        // 2. Clean Framed Viewfinder Stage — EXPLICIT LayoutDirection.Ltr fixes Arabic RTL mirrored touch/reticle!
+        // Floating translucent drawers live INSIDE this same weight(1f) Box so opening ANY drawer NEVER shrinks the viewfinder!
+        val parentLayoutDir = LocalLayoutDirection.current
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Box(
                 modifier = Modifier
+                    .weight(1f)
                     .fillMaxWidth()
-                    .aspectRatio(displayAspect, matchHeightConstraintsFirst = true)
-                    .clip(RoundedCornerShape(22.dp))
-                    .border(0.6.dp, DividerLine, RoundedCornerShape(22.dp))
-                    .onSizeChanged { sz ->
-                        vfWidth = sz.width.toFloat().coerceAtLeast(1f)
-                        vfHeight = sz.height.toFloat().coerceAtLeast(1f)
-                    }
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, _, zoom, _ ->
-                            if (abs(zoom - 1f) > 0.005f) {
-                                viewModel.onPinchZoom(zoom)
-                            }
-                        }
-                    }
-                    .pointerInput(sheetOpen, zoomWheelOpen) {
-                        detectTapGestures { offset ->
-                            if (sheetOpen) {
-                                sheetOpen = false
-                            } else if (zoomWheelOpen) {
-                                zoomWheelOpen = false
-                            } else {
-                                focusTapPos = offset
-                                focusTapId++
-                                viewModel.tapToFocus(offset.x / vfWidth, offset.y / vfHeight)
-                            }
-                        }
-                    }
-                    .pointerInput(focusTapId) {
-                        var evAccum = 0f
-                        detectDragGestures(
-                            onDragStart = { if (focusTapPos != null) evDragging = true },
-                            onDragEnd = { evDragging = false; evAccum = 0f },
-                            onDragCancel = { evDragging = false; evAccum = 0f },
-                            onDrag = { change, dragAmount ->
-                                if (focusTapPos != null) {
-                                    change.consume()
-                                    evAccum -= dragAmount.y
-                                    val stepPx = 24f
-                                    if (abs(evAccum) >= stepPx) {
-                                        val delta = (evAccum / stepPx).toInt()
-                                        evAccum -= delta * stepPx
-                                        viewModel.updateControls {
-                                            it.copy(
-                                                autoExposure = true,
-                                                evCompensation = (it.evCompensation + delta).coerceIn(-12, 12)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        )
-                    }
+                    .background(OledBlack)
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                contentAlignment = Alignment.Center
             ) {
-                AndroidView(
-                    factory = { ctx ->
-                        TextureView(ctx).apply {
-                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                private var windowSurface: Surface? = null
-                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                    windowSurface = Surface(st)
-                                    viewModel.onPreviewSurfaceReady(windowSurface!!, w, h)
-                                }
-
-                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                    viewModel.onPreviewSurfaceSizeChanged(w, h)
-                                }
-
-                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                    viewModel.onPreviewSurfaceDestroyed()
-                                    windowSurface?.release()
-                                    windowSurface = null
-                                    return true
-                                }
-
-                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
+                val ratio = state.aspectRatio
+                val targetDisplayAspect = when (ratio) {
+                    AspectRatioMode.RATIO_4_3 -> 3f / 4f
+                    AspectRatioMode.RATIO_16_9 -> 16f / 9f
+                    AspectRatioMode.RATIO_9_16 -> 9f / 16f
+                    AspectRatioMode.RATIO_239_1 -> 2.39f
+                    AspectRatioMode.RATIO_1_1 -> 1f
+                }
+                val displayAspect by animateFloatAsState(
+                    targetValue = targetDisplayAspect,
+                    animationSpec = spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow),
+                    label = "vfDisplayAspect"
                 )
 
-                // Cinema 2.39:1 Letterbox bars
-                if (ratio == AspectRatioMode.RATIO_239_1) {
-                    Box(Modifier.align(Alignment.TopCenter).fillMaxWidth().height(22.dp).background(Color.Black.copy(alpha = 0.90f)))
-                    Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(22.dp).background(Color.Black.copy(alpha = 0.90f)))
-                }
+                var vfWidth by remember { mutableFloatStateOf(1f) }
+                var vfHeight by remember { mutableFloatStateOf(1f) }
 
-                // Subtle iOS Rule-of-Thirds Grid + Gyroscope Level
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    if (state.controls.showGrid) {
-                        val gridColor = Color.White.copy(alpha = 0.16f)
-                        drawLine(gridColor, Offset(size.width / 3f, 0f), Offset(size.width / 3f, size.height), 0.8f)
-                        drawLine(gridColor, Offset(size.width * 2f / 3f, 0f), Offset(size.width * 2f / 3f, size.height), 0.8f)
-                        drawLine(gridColor, Offset(0f, size.height / 3f), Offset(size.width, size.height / 3f), 0.8f)
-                        drawLine(gridColor, Offset(0f, size.height * 2f / 3f), Offset(size.width, size.height * 2f / 3f), 0.8f)
-                    }
-                    if (state.controls.showLevel) {
-                        val roll = state.telemetry.rollDeg
-                        if (abs(roll) < 16f) {
-                            val center = Offset(size.width / 2f, size.height / 2f)
-                            val isFlat = abs(roll) <= 1.2f
-                            val lineColor = if (isFlat) IosYellow else Color.White.copy(alpha = 0.60f)
-                            drawLine(Color.White.copy(alpha = 0.28f), Offset(center.x - 42f, center.y), Offset(center.x - 24f, center.y), 1.4f)
-                            drawLine(Color.White.copy(alpha = 0.28f), Offset(center.x + 24f, center.y), Offset(center.x + 42f, center.y), 1.4f)
-                            rotate(degrees = -roll, pivot = center) {
-                                drawLine(lineColor, Offset(center.x - 20f, center.y), Offset(center.x + 20f, center.y), if (isFlat) 2.6f else 1.6f)
+                // Tap outside the viewfinder frame (e.g. black bars in 16:9 / 2.39:1) dismisses open sheets cleanly
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(sheetOpen, zoomWheelOpen) {
+                            detectTapGestures(
+                                onTap = {
+                                    if (sheetOpen) sheetOpen = false
+                                    else if (zoomWheelOpen) zoomWheelOpen = false
+                                }
+                            )
+                        }
+                )
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(displayAspect, matchHeightConstraintsFirst = displayAspect < 1f)
+                        .clip(RoundedCornerShape(22.dp))
+                        .border(
+                            width = if (shutterPulseAlpha.value > 0.02f) 1.8.dp else 0.7.dp,
+                            color = if (shutterPulseAlpha.value > 0.02f) Color.White.copy(alpha = 0.85f) else DividerLine,
+                            shape = RoundedCornerShape(22.dp)
+                        )
+                        .onSizeChanged { sz ->
+                            vfWidth = sz.width.toFloat().coerceAtLeast(1f)
+                            vfHeight = sz.height.toFloat().coerceAtLeast(1f)
+                        }
+                        .pointerInput(Unit) {
+                            detectTransformGestures { _, _, zoom, _ ->
+                                if (abs(zoom - 1f) > 0.005f) {
+                                    viewModel.onPinchZoom(zoom)
+                                }
                             }
                         }
-                    }
-                }
+                        .pointerInput(sheetOpen, zoomWheelOpen) {
+                            detectTapGestures(
+                                onTap = { offset ->
+                                    if (sheetOpen) {
+                                        sheetOpen = false
+                                    } else if (zoomWheelOpen) {
+                                        zoomWheelOpen = false
+                                    } else {
+                                        focusTapPos = offset
+                                        aeMeterPos = null
+                                        focusTapId++
+                                        viewModel.tapToFocus(offset.x / vfWidth, offset.y / vfHeight)
+                                    }
+                                },
+                                onLongPress = { offset ->
+                                    if (!sheetOpen && !zoomWheelOpen) {
+                                        focusTapPos = offset
+                                        aeMeterPos = null
+                                        focusTapId++
+                                        viewModel.setAeAfLock(true, offset.x / vfWidth, offset.y / vfHeight)
+                                    }
+                                }
+                            )
+                        }
+                        .pointerInput(focusTapId, state.isRecording) {
+                            var evAccum = 0f
+                            var swipeXAccum = 0f
+                            var swipeYAccum = 0f
+                            var modeSwiped = false
+                            detectDragGestures(
+                                onDragStart = {
+                                    evAccum = 0f
+                                    swipeXAccum = 0f
+                                    swipeYAccum = 0f
+                                    modeSwiped = false
+                                    if (focusTapPos != null) evDragging = true
+                                },
+                                onDragEnd = { evDragging = false; evAccum = 0f },
+                                onDragCancel = { evDragging = false; evAccum = 0f },
+                                onDrag = { change, dragAmount ->
+                                    swipeXAccum += dragAmount.x
+                                    swipeYAccum += dragAmount.y
+                                    if (focusTapPos != null && abs(swipeYAccum) >= abs(swipeXAccum) * 0.8f) {
+                                        change.consume()
+                                        evAccum -= dragAmount.y
+                                        val stepPx = 22f
+                                        if (abs(evAccum) >= stepPx) {
+                                            val delta = (evAccum / stepPx).toInt()
+                                            evAccum -= delta * stepPx
+                                            viewModel.playDialDetent()
+                                            viewModel.updateControls {
+                                                it.copy(
+                                                    autoExposure = true,
+                                                    evCompensation = (it.evCompensation + delta).coerceIn(-12, 12)
+                                                )
+                                            }
+                                        }
+                                    } else if (!modeSwiped && !state.isRecording &&
+                                        abs(swipeXAccum) > 78f && abs(swipeXAccum) > abs(swipeYAccum) * 1.4f
+                                    ) {
+                                        change.consume()
+                                        modeSwiped = true
+                                        viewModel.stepModeBySwipe(if (swipeXAccum < 0f) 1 else -1)
+                                    }
+                                }
+                            )
+                        }
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    private var windowSurface: Surface? = null
+                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                        windowSurface = Surface(st)
+                                        viewModel.onPreviewSurfaceReady(windowSurface!!, w, h)
+                                    }
 
-                // Minimal Live Telemetry Badge (Top-Start — numbers only, zero clutter!)
-                if (state.telemetry.iso > 0) {
-                    Surface(
-                        color = GlassPill,
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(0.5.dp, DividerLine),
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(10.dp)
-                    ) {
-                        Text(
-                            text = "ISO ${state.telemetry.iso} · ${FormatUtils.formatShutter(state.telemetry.exposureNs)}",
-                            color = TextMain.copy(alpha = 0.92f),
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                        viewModel.onPreviewSurfaceSizeChanged(w, h)
+                                    }
+
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                        viewModel.onPreviewSurfaceDestroyed()
+                                        windowSurface?.release()
+                                        windowSurface = null
+                                        return true
+                                    }
+
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+
+                    // Thicker Dual-Tone High-Visibility Grid + Dual-Axis Pro Horizon Leveler (aligned to live frame!)
+                    FlagshipCompositionOverlay(
+                        gridStyle = if (state.controls.showGrid) state.controls.gridStyle else GridStyle.OFF,
+                        showLevel = state.controls.showLevel,
+                        rollDeg = state.telemetry.rollDeg,
+                        pitchDeg = state.telemetry.pitchDeg,
+                    )
+
+                    // Phase 5C Live APU Object & Eye Focus Tracking Overlay (LTR frame coordinates!)
+                    ApuTrackingOverlayCanvas(overlay = state.trackingOverlay)
+
+                    // 100% Exact LTR Focus Reticle + Vertical EV Sun Rail + Independent Draggable AE Metering Dot
+                    focusTapPos?.let { pos ->
+                        FlagshipFocusAndAeOverlay(
+                            focusPos = pos,
+                            aePos = aeMeterPos,
+                            tapId = focusTapId,
+                            vfWidth = vfWidth,
+                            vfHeight = vfHeight,
+                            evComp = state.controls.evCompensation,
+                            aeAfLocked = state.controls.aeAfLocked,
+                            isManualFocus = !state.controls.autoFocus,
+                            isDraggingEv = evDragging,
+                            onDragAeMeter = { nextPos ->
+                                aeMeterPos = nextPos
+                                viewModel.setIndependentMeteringPoint(nextPos.x / vfWidth, nextPos.y / vfHeight)
+                            }
+                        )
+                    }
+
+                    // Subtle Translucent Glass Shutter Pulse (NO hard black curtain!)
+                    if (shutterPulseAlpha.value > 0.005f) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.White.copy(alpha = shutterPulseAlpha.value))
                         )
                     }
                 }
 
-                // Optional Histogram (Top-End)
-                if (state.controls.showHistogram) {
-                    CleanHistogramWidget(
-                        bins = state.telemetry.histogramBins,
-                        clip = state.telemetry.clippedHighlightsPct,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(10.dp)
+                // --- OUTER STAGE HUD OVERLAYS (never squished in 16:9 / 2.39:1 and never shrink the viewfinder!) ---
+
+                // Top-Left Stack: Live Telemetry Pill + Smart Night / Tripod Stability Pill
+                Column(
+                    horizontalAlignment = Alignment.Start,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                ) {
+                    if (state.telemetry.iso > 0) {
+                        Surface(
+                            color = GlassPill,
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(0.6.dp, DividerLine),
+                        ) {
+                            val tripodBadge = if (state.telemetry.isTripodStable) " · ⏣" else ""
+                            Text(
+                                text = "ISO ${state.telemetry.iso} · ${FormatUtils.formatShutter(state.telemetry.exposureNs)}$tripodBadge",
+                                color = TextMain.copy(alpha = 0.94f),
+                                fontSize = 10.sp,
+                                style = TabularNumStyle,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    if (!state.mode.isVideo &&
+                        state.telemetry.captureStage == CaptureStage.IDLE &&
+                        (state.mode == CameraMode.NIGHT_MFNR ||
+                            state.controls.nightModeSetting == NightModeSetting.MAX ||
+                            state.telemetry.autoNightRecommended ||
+                            state.telemetry.isTripodStable)
+                    ) {
+                        SmartNightAndTripodPill(
+                            setting = state.controls.nightModeSetting,
+                            autoNightRecommended = state.telemetry.autoNightRecommended,
+                            isTripodStable = state.telemetry.isTripodStable,
+                            fastUi = state.controls.lightFastUiEnabled,
+                            onCycleNight = { viewModel.cycleNightModeSetting() },
+                        )
+                    }
+                }
+
+                // Top-Right Stack: Optional Histogram + Minimal Queue / AE-AF Lock / Corner Status Pills
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                ) {
+                    if (state.controls.showHistogram) {
+                        CleanHistogramWidget(
+                            bins = state.telemetry.histogramBins,
+                            clip = state.telemetry.clippedHighlightsPct,
+                            sourceLabel = state.telemetry.histogramSource,
+                        )
+                    }
+                    FlagshipCornerStatusPills(
+                        queue = state.shotQueue,
+                        aeAfLocked = state.controls.aeAfLocked,
+                        cornerStatus = state.cornerStatusText,
+                        onUnlockAeAf = {
+                            viewModel.clearFocusMetering()
+                            focusTapPos = null
+                            aeMeterPos = null
+                        }
                     )
                 }
 
-                // Floating AWB Manual Kelvin Strip (smoothly slides in when user switches AWB OFF!)
+                // Floating Manual AWB Kelvin + Tint Strip
                 androidx.compose.animation.AnimatedVisibility(
                     visible = !state.controls.wbAuto,
                     enter = fadeIn(tween(180)) + slideInVertically { -it / 2 },
                     exit = fadeOut(tween(140)) + slideOutVertically { -it / 2 },
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(top = 38.dp, start = 14.dp, end = 14.dp)
+                        .padding(top = 42.dp, start = 12.dp, end = 12.dp)
                 ) {
                     IosQuickAwbBar(
                         kelvin = state.controls.wbKelvin,
+                        tint = state.controls.wbTint,
                         onKelvinChange = { viewModel.setWbKelvin(it) },
+                        onTintChange = { viewModel.setWbTint(it) },
                         onReEnableAwb = { viewModel.toggleAwb() }
                     )
                 }
 
-                // Floating Video Color Profile Strip (1-tap Natural / Standard / Leica / ZEL / iPhone / Sony / Log!)
+                // Floating Video Color Profile Strip
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.mode.isVideo && videoColorStripOpen,
                     enter = fadeIn(tween(180)) + slideInVertically { -it / 2 },
@@ -497,7 +638,7 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
                     modifier = Modifier
                         .align(Alignment.TopCenter)
                         .padding(
-                            top = if (!state.controls.wbAuto) 94.dp else 38.dp,
+                            top = if (!state.controls.wbAuto) 118.dp else 42.dp,
                             start = 10.dp,
                             end = 10.dp
                         )
@@ -514,16 +655,18 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
                     )
                 }
 
-                // iOS 18 Spring-Animated Focus Reticle + Vertical EV Sun Slider
-                focusTapPos?.let { pos ->
-                    IosFocusReticle(
-                        tapPos = pos,
-                        tapId = focusTapId,
-                        vfWidth = vfWidth,
-                        evComp = state.controls.evCompensation,
-                        isManualFocus = !state.controls.autoFocus,
-                        isDraggingEv = evDragging
-                    )
+                // Phase 5C Dismissible Lens Smudge Warning Pill
+                val showLensDirty = state.telemetry.lensDirtyDetected &&
+                    System.currentTimeMillis() >= state.lensDirtyDismissedUntilMs
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = showLensDirty,
+                    enter = fadeIn(tween(180)) + slideInVertically { -it / 2 },
+                    exit = fadeOut(tween(140)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 42.dp)
+                ) {
+                    LensDirtyWarningPill(onDismiss = { viewModel.dismissLensDirtyWarning() })
                 }
 
                 // Self-Timer Big Countdown Overlay
@@ -533,15 +676,35 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
                         color = IosYellow,
                         fontSize = 84.sp,
                         fontWeight = FontWeight.Bold,
+                        style = TabularNumStyle,
                         modifier = Modifier.align(Alignment.Center)
                     )
                 }
 
-                // Minimal Frosted Toast Pill
+                // Phase 5B Two-Stage Capture Status Banner
+                val stageTopDp = when {
+                    !state.controls.wbAuto && state.mode.isVideo && videoColorStripOpen -> 192.dp
+                    !state.controls.wbAuto -> 122.dp
+                    state.mode.isVideo && videoColorStripOpen -> 114.dp
+                    else -> 12.dp
+                }
+                CaptureStageBanner(
+                    stage = state.telemetry.captureStage,
+                    collected = state.telemetry.captureFramesCollected,
+                    target = state.telemetry.captureFramesTarget,
+                    fastUi = state.controls.lightFastUiEnabled,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = stageTopDp)
+                )
+
+                // Error / Warning / Optional Debug Toast Pill
                 val toastTopDp = when {
-                    !state.controls.wbAuto && state.mode.isVideo && videoColorStripOpen -> 166.dp
-                    !state.controls.wbAuto || (state.mode.isVideo && videoColorStripOpen) -> 108.dp
-                    else -> 40.dp
+                    state.telemetry.captureStage != CaptureStage.IDLE -> stageTopDp + 48.dp
+                    !state.controls.wbAuto && state.mode.isVideo && videoColorStripOpen -> 192.dp
+                    !state.controls.wbAuto -> 122.dp
+                    state.mode.isVideo && videoColorStripOpen -> 114.dp
+                    else -> 44.dp
                 }
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.toastMessage != null,
@@ -553,94 +716,214 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
                 ) {
                     state.toastMessage?.let { msg ->
                         Surface(
-                            color = GlassDark,
+                            color = if (state.controls.lightFastUiEnabled) Color(0xEE141418) else GlassDark,
                             shape = RoundedCornerShape(18.dp),
-                            border = BorderStroke(0.6.dp, IosYellow.copy(alpha = 0.50f))
+                            border = BorderStroke(0.7.dp, IosYellow.copy(alpha = 0.55f))
                         ) {
                             Text(
                                 text = msg,
                                 color = TextMain,
                                 fontSize = 11.sp,
                                 maxLines = 2,
-                                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                textAlign = TextAlign.Center,
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                             )
                         }
                     }
                 }
 
-                // Bottom Viewfinder Floating Stack: Manual Focus (F) Depth Ring + iOS Animated Zoom Control
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                // Bottom Viewfinder Floating Stack (hidden smoothly while a floating drawer is open!)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = !sheetOpen,
+                    enter = fadeIn(tween(150)),
+                    exit = fadeOut(tween(100)),
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = 12.dp, start = 14.dp, end = 14.dp)
+                        .padding(bottom = 10.dp, start = 12.dp, end = 12.dp)
                 ) {
-                    // Floating Focus Depth Strip (appears ONLY when F manual focus is active!)
-                    AnimatedVisibility(
-                        visible = !state.controls.autoFocus,
-                        enter = fadeIn(tween(180)) + slideInVertically { it / 2 },
-                        exit = fadeOut(tween(140)) + slideOutVertically { it / 2 }
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
-                        val maxF = (state.activeLens?.minFocusDistance ?: 10f).coerceAtLeast(1f)
-                        IosQuickFocusDepthBar(
-                            focusDistance = state.controls.focusDistance,
-                            maxFocus = maxF,
-                            peakingEnabled = state.grade.focusPeaking,
-                            onFocusChange = { viewModel.setManualFocusDistance(it) },
-                            onTogglePeaking = {
-                                viewModel.playUiTap()
-                                viewModel.updateGrade { it.copy(focusPeaking = !it.focusPeaking) }
-                            },
-                            onBackToAf = { viewModel.toggleFocusMode() }
-                        )
-                    }
-
-                    // Expandable Precision iOS Zoom Wheel (smooth continuous zoom!)
-                    AnimatedVisibility(
-                        visible = zoomWheelOpen && state.activeLens?.isFront != true,
-                        enter = fadeIn(tween(160)) + expandVertically(spring(stiffness = Spring.StiffnessMedium)),
-                        exit = fadeOut(tween(120)) + shrinkVertically()
-                    ) {
-                        IosZoomWheelSlider(
-                            zoom = state.controls.zoomRatio,
-                            maxZoom = (state.activeLens?.maxDigitalZoom ?: 8f).coerceAtMost(10f),
-                            onZoomChange = { viewModel.setZoomContinuous(it) }
-                        )
-                    }
-
-                    // iOS 18 Extended Animated Zoom Capsule (0.6 · 1 · 2 · 3 · 5 · 8/10)
-                    IosZoomCapsule(
-                        activeZoom = if (state.activeLens?.zoomLabel == "0.6x") 0.6f else state.controls.zoomRatio,
-                        maxZoom = (state.activeLens?.maxDigitalZoom ?: 8f).coerceAtMost(10f),
-                        hasUltrawide = state.lenses.any { !it.isFront && it.zoomLabel == "0.6x" },
-                        isFront = state.activeLens?.isFront == true,
-                        wheelOpen = zoomWheelOpen,
-                        onSelectZoom = { target ->
-                            val cur = if (state.activeLens?.zoomLabel == "0.6x") 0.6f else state.controls.zoomRatio
-                            if (abs(cur - target) < 0.08f && target >= 1f) {
-                                viewModel.playUiTap()
-                                zoomWheelOpen = !zoomWheelOpen
-                            } else {
-                                viewModel.selectZoomPreset(target)
+                        AnimatedVisibility(
+                            visible = state.activeSceneSuggestion != null &&
+                                !state.isRecording &&
+                                state.controls.autoFocus &&
+                                state.telemetry.captureStage == CaptureStage.IDLE,
+                            enter = fadeIn(tween(180)) + slideInVertically { it / 2 },
+                            exit = fadeOut(tween(120))
+                        ) {
+                            state.activeSceneSuggestion?.let { sug ->
+                                AiSceneAdvisorPill(
+                                    suggestion = sug,
+                                    fastUi = state.controls.lightFastUiEnabled,
+                                    onApply = { viewModel.applySceneSuggestion() },
+                                    onDismiss = { viewModel.dismissSceneSuggestion() },
+                                )
                             }
                         }
-                    )
+
+                        AnimatedVisibility(
+                            visible = state.mode == CameraMode.PORTRAIT && !state.isRecording && state.controls.autoFocus,
+                            enter = fadeIn(tween(160)),
+                            exit = fadeOut(tween(120))
+                        ) {
+                            PortraitNativeControlBar(
+                                engine = state.controls.portraitEngine,
+                                apertureF = state.controls.portraitApertureF,
+                                bokehShape = state.controls.portraitBokehShape,
+                                lighting = state.controls.portraitLighting,
+                                skinSmooth = state.controls.skinSmoothLevel,
+                                nativeFeatures = state.nativeFeatures,
+                                fastUi = state.controls.lightFastUiEnabled,
+                                onSelectEngine = { viewModel.setPortraitEngine(it) },
+                                onApertureChange = { viewModel.setPortraitAperture(it) },
+                                onSelectShape = { viewModel.setPortraitBokehShape(it) },
+                                onSelectLighting = { viewModel.setPortraitLighting(it) },
+                                onSkinSmoothChange = { viewModel.setSkinSmoothLevel(it) },
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = state.mode == CameraMode.LONG_EXPOSURE && !state.isRecording,
+                            enter = fadeIn(tween(160)),
+                            exit = fadeOut(tween(120))
+                        ) {
+                            LongExposureDurationBar(
+                                selected = state.controls.longExposureDuration,
+                                onSelect = { viewModel.setLongExposureDuration(it) },
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = !state.controls.autoFocus,
+                            enter = fadeIn(tween(180)) + slideInVertically { it / 2 },
+                            exit = fadeOut(tween(140)) + slideOutVertically { it / 2 }
+                        ) {
+                            val maxF = (state.activeLens?.minFocusDistance ?: 10f).coerceAtLeast(1f)
+                            IosQuickFocusDepthBar(
+                                focusDistance = state.controls.focusDistance,
+                                maxFocus = maxF,
+                                peakingEnabled = state.grade.focusPeaking,
+                                loupeZoom = state.mfLoupePreferredZoom,
+                                loupeActive = state.mfLoupeActive,
+                                onFocusChange = { viewModel.setManualFocusDistance(it) },
+                                onDragStateChanged = { dragging -> viewModel.setManualFocusLoupeActive(dragging) },
+                                onHapticTick = { viewModel.playDialDetent() },
+                                onToggleLoupeZoom = { viewModel.toggleMfLoupePreferredZoom() },
+                                onTogglePeaking = {
+                                    viewModel.playUiTap()
+                                    viewModel.updateGrade { it.copy(focusPeaking = !it.focusPeaking) }
+                                },
+                                onBackToAf = { viewModel.toggleFocusMode() }
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = zoomWheelOpen && state.activeLens?.isFront != true,
+                            enter = fadeIn(tween(160)) + expandVertically(spring(stiffness = Spring.StiffnessMedium)),
+                            exit = fadeOut(tween(120)) + shrinkVertically()
+                        ) {
+                            IosZoomWheelSlider(
+                                zoom = state.controls.zoomRatio,
+                                maxZoom = (state.activeLens?.maxDigitalZoom ?: 8f).coerceAtMost(10f),
+                                onZoomChange = { viewModel.setZoomContinuous(it) }
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = !state.isRecording && state.controls.autoFocus && !zoomWheelOpen,
+                            enter = fadeIn(tween(160)),
+                            exit = fadeOut(tween(120))
+                        ) {
+                            FlagshipCustomPresetsStrip(
+                                presets = state.customPresets,
+                                activeSlot = state.activeCustomSlot,
+                                enabled = !state.isRecording,
+                                onRecall = { slot -> viewModel.applyCustomPreset(slot) },
+                                onSaveLongPress = { slot -> viewModel.saveCurrentToCustomPreset(slot) }
+                            )
+                        }
+
+                        FlagshipFocalLengthBar(
+                            activeZoom = state.controls.zoomRatio,
+                            isUltrawide = state.activeLens?.zoomLabel == "0.6x",
+                            hasUltrawide = state.lenses.any { !it.isFront && it.zoomLabel == "0.6x" },
+                            isFront = state.activeLens?.isFront == true,
+                            wheelOpen = zoomWheelOpen,
+                            iconRotationDeg = iconRotDeg,
+                            onSelectFocalMm = { mm -> viewModel.selectFocalLength(mm) },
+                            onToggleWheel = {
+                                viewModel.playUiTap()
+                                zoomWheelOpen = !zoomWheelOpen
+                            }
+                        )
+                    }
                 }
 
-                // Crisp iOS Black Shutter Flash Overlay
-                if (shutterBlinkAlpha.value > 0.01f) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.Black.copy(alpha = shutterBlinkAlpha.value))
-                    )
+                // 4. Floating Translucent Liquid Glass Control Sheet (overlays bottom of stage — ZERO viewfinder shrink!)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = sheetOpen,
+                    enter = if (state.controls.lightFastUiEnabled) fadeIn(tween(80))
+                    else slideInVertically(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)) { it / 2 } + fadeIn(tween(160)),
+                    exit = if (state.controls.lightFastUiEnabled) fadeOut(tween(60))
+                    else slideOutVertically(tween(140)) { it / 2 } + fadeOut(tween(110)),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 6.dp)
+                ) {
+                    CompositionLocalProvider(LocalLayoutDirection provides parentLayoutDir) {
+                        Surface(
+                            color = if (state.controls.lightFastUiEnabled) Color(0xF0121216) else Color(0xE0141418),
+                            shape = RoundedCornerShape(22.dp),
+                            border = BorderStroke(0.6.dp, Color(0x2AFFFFFF)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 288.dp)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                            ) {
+                                when (activeSheetTab) {
+                                    SheetTab.FILTERS -> FiltersTabContent(
+                                        state = state,
+                                        selectedCategory = activeFilterCategory,
+                                        onSelectCategory = { viewModel.playUiTap(); activeFilterCategory = it },
+                                        onSelectPreset = { p -> viewModel.selectColorPreset(p) },
+                                        onIntensityChange = { v -> viewModel.updateGrade { it.copy(presetIntensity = v) } },
+                                        onVignetteChange = { v -> viewModel.updateGrade { it.copy(vignette = v) } },
+                                        onGrainChange = { v -> viewModel.updateGrade { it.copy(grain = v) } },
+                                        onHalationChange = { v -> viewModel.updateGrade { it.copy(halation = v) } },
+                                        onSelectStylePalette = { pal -> viewModel.selectPhotographicStylePalette(pal) },
+                                        onDragStyleToneColor = { t, c -> viewModel.setStyleToneColor(t, c) },
+                                        onStyleWarmthChange = { w -> viewModel.updateGrade { it.copy(warmth = w) } },
+                                        onResetStyle = { viewModel.resetPhotographicStyle() },
+                                        onDetentTick = { viewModel.playDialDetent() },
+                                        onImportLut = { lutPickerLauncher.launch(arrayOf("*/*")) },
+                                        onClearLut = { viewModel.playUiTap(); viewModel.clearCustomLut() },
+                                        onLutIntensityChange = { v -> viewModel.updateGrade { it.copy(lutIntensity = v) } },
+                                        onToggleDisplayLutOnly = { v -> viewModel.updateGrade { it.copy(displayLutOnly = v) } },
+                                    )
+                                    SheetTab.COLORS -> ColorsAndDenoiseTabContent(state = state, viewModel = viewModel)
+                                    SheetTab.MANUAL -> ManualTabContent(
+                                        state = state,
+                                        activeDial = activeManualDial,
+                                        onSelectDial = { viewModel.playUiTap(); activeManualDial = it },
+                                        viewModel = viewModel
+                                    )
+                                    SheetTab.PRO_VIDEO -> VideoAndBlackmagicTabContent(state = state, viewModel = viewModel)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // 3. Pure Icon-First iOS 18 Pro Dock (zero text clutter!)
+        // 3. Pure Icon-First Liquid Glass Dock
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -651,17 +934,17 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
         ) {
             SheetTab.entries.forEach { tab ->
                 val selected = sheetOpen && activeSheetTab == tab
-                val bg by animateColorAsState(if (selected) IosYellowSoft else CardBg, label = "tabBg")
-                val borderCol by animateColorAsState(if (selected) IosYellow else DividerLine, label = "tabBorder")
+                val bg by animateColorAsState(if (selected) Color(0x28FFFFFF) else CardBg, label = "tabBg")
+                val borderCol by animateColorAsState(if (selected) Color(0x44FFFFFF) else DividerLine, label = "tabBorder")
                 val iconScale by animateFloatAsState(
-                    targetValue = if (selected) 1.12f else 1.0f,
+                    targetValue = if (selected && !state.controls.lightFastUiEnabled) 1.12f else 1.0f,
                     animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
                     label = "tabScale"
                 )
                 Surface(
                     color = bg,
                     shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(if (selected) 1.dp else 0.5.dp, borderCol),
+                    border = BorderStroke(0.6.dp, borderCol),
                     modifier = Modifier
                         .weight(1f)
                         .height(34.dp)
@@ -679,10 +962,11 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
                         Icon(
                             tab.icon,
                             contentDescription = tab.labelAr,
-                            tint = if (selected) IosYellow else TextMain.copy(alpha = 0.86f),
+                            tint = if (selected) IosYellow else TextMain.copy(alpha = 0.88f),
                             modifier = Modifier
                                 .size(18.dp)
                                 .scale(iconScale)
+                                .graphicsLayer { rotationZ = iconRotDeg }
                         )
                     }
                 }
@@ -711,51 +995,7 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
             }
         }
 
-        // 4. Smooth Spring-Animated iOS Pro Control Sheet
-        AnimatedVisibility(
-            visible = sheetOpen,
-            enter = expandVertically(spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMediumLow)) + fadeIn(tween(180)),
-            exit = shrinkVertically(tween(160)) + fadeOut(tween(120))
-        ) {
-            Surface(
-                color = SheetBg,
-                shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp),
-                border = BorderStroke(0.6.dp, DividerLine),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 260.dp)
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
-                ) {
-                    when (activeSheetTab) {
-                        SheetTab.FILTERS -> FiltersTabContent(
-                            state = state,
-                            selectedCategory = activeFilterCategory,
-                            onSelectCategory = { viewModel.playUiTap(); activeFilterCategory = it },
-                            onSelectPreset = { p -> viewModel.playUiTap(); viewModel.updateGrade { it.copy(preset = p) } },
-                            onIntensityChange = { v -> viewModel.updateGrade { it.copy(presetIntensity = v) } },
-                            onImportLut = { lutPickerLauncher.launch(arrayOf("*/*")) },
-                            onClearLut = { viewModel.playUiTap(); viewModel.clearCustomLut() },
-                            onLutIntensityChange = { v -> viewModel.updateGrade { it.copy(lutIntensity = v) } },
-                            onToggleDisplayLutOnly = { v -> viewModel.updateGrade { it.copy(displayLutOnly = v) } },
-                        )
-                        SheetTab.COLORS -> ColorsAndDenoiseTabContent(state = state, viewModel = viewModel)
-                        SheetTab.MANUAL -> ManualTabContent(
-                            state = state,
-                            activeDial = activeManualDial,
-                            onSelectDial = { viewModel.playUiTap(); activeManualDial = it },
-                            viewModel = viewModel
-                        )
-                        SheetTab.PRO_VIDEO -> VideoAndBlackmagicTabContent(state = state, viewModel = viewModel)
-                    }
-                }
-            }
-        }
-
-        // 5. Authentic iOS 18 Bottom Capture Deck
+        // 5. Flagship Bottom Capture Deck (Fluid Swipe Mode Scroller + Gallery + Morphing Shutter + Flip)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -763,62 +1003,94 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
                 .padding(top = 6.dp, bottom = 14.dp, start = 22.dp, end = 22.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Mode Scroller (clean single-word iOS carousel)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(22.dp, Alignment.CenterHorizontally)
-            ) {
-                CameraMode.entries.forEach { m ->
-                    val selected = state.mode == m
-                    val textColor by animateColorAsState(if (selected) IosYellow else TextMuted, label = "modeColor")
-                    val textScale by animateFloatAsState(
-                        targetValue = if (selected) 1.06f else 1.0f,
-                        animationSpec = spring(stiffness = Spring.StiffnessMedium),
-                        label = "modeScale"
-                    )
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier
-                            .scale(textScale)
-                            .clickable(enabled = !state.isRecording) {
-                                viewModel.playUiTap()
-                                viewModel.selectMode(m)
-                            }
-                            .padding(vertical = 2.dp, horizontal = 4.dp)
-                    ) {
-                        Text(
-                            text = m.labelAr,
-                            color = textColor,
-                            fontSize = 13.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            // Mode Scroller (explicit LTR LazyRow carousel with auto-scroll so no mode label ever clips!)
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                val modes = CameraMode.entries
+                val modeListState = rememberLazyListState(
+                    initialFirstVisibleItemIndex = modes.indexOf(state.mode).coerceAtLeast(0)
+                )
+                LaunchedEffect(state.mode) {
+                    val idx = modes.indexOf(state.mode)
+                    if (idx >= 0) {
+                        modeListState.animateScrollToItem((idx - 1).coerceAtLeast(0))
+                    }
+                }
+                LazyRow(
+                    state = modeListState,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .pointerInput(state.isRecording) {
+                            var accum = 0f
+                            var swiped = false
+                            detectHorizontalDragGestures(
+                                onDragStart = { accum = 0f; swiped = false },
+                                onHorizontalDrag = { change, drag ->
+                                    if (!state.isRecording && !swiped) {
+                                        accum += drag
+                                        if (abs(accum) > 48f) {
+                                            change.consume()
+                                            swiped = true
+                                            viewModel.stepModeBySwipe(if (accum < 0f) 1 else -1)
+                                        }
+                                    }
+                                }
+                            )
+                        },
+                    contentPadding = PaddingValues(horizontal = 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterHorizontally)
+                ) {
+                    items(modes, key = { it.name }) { m ->
+                        val selected = state.mode == m
+                        val textColor by animateColorAsState(if (selected) IosYellow else TextMuted, label = "modeColor")
+                        val textScale by animateFloatAsState(
+                            targetValue = if (selected && !state.controls.lightFastUiEnabled) 1.07f else 0.98f,
+                            animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
+                            label = "modeScale"
                         )
-                        Spacer(Modifier.height(3.dp))
-                        Box(
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
-                                .size(if (selected) 4.5.dp else 0.dp)
-                                .clip(CircleShape)
-                                .background(IosYellow)
-                        )
+                                .scale(textScale)
+                                .clickable(enabled = !state.isRecording) {
+                                    viewModel.playUiTap()
+                                    viewModel.selectMode(m)
+                                }
+                                .padding(vertical = 2.dp, horizontal = 4.dp)
+                        ) {
+                            Text(
+                                text = m.labelAr,
+                                color = textColor,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Box(
+                                modifier = Modifier
+                                    .size(if (selected) 4.5.dp else 0.dp)
+                                    .clip(CircleShape)
+                                    .background(IosYellow)
+                            )
+                        }
                     }
                 }
             }
 
-            // Gallery · iOS Morphing Shutter · Animated Flip
+            // Gallery (instant postview!) · Spring-Morphing Shutter + Hardware Queue Ring · Animated Flip
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Gallery Thumbnail
                 Box(
                     modifier = Modifier
                         .size(48.dp)
                         .scale(thumbScale.value)
-                        .clip(RoundedCornerShape(12.dp))
+                        .graphicsLayer { rotationZ = iconRotDeg }
+                        .clip(RoundedCornerShape(13.dp))
                         .background(CardBg)
-                        .border(0.8.dp, DividerLine, RoundedCornerShape(12.dp))
+                        .border(0.9.dp, DividerLine, RoundedCornerShape(13.dp))
                         .clickable {
                             viewModel.playUiTap()
                             val intent = if (state.lastSavedUri != null) {
@@ -845,15 +1117,16 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
                     }
                 }
 
-                // Authentic iOS 18 Spring-Morphing Shutter Button + Animated HDR+ Processing Ring
                 IosShutterButton(
                     isVideo = state.mode.isVideo,
                     isRecording = state.isRecording,
                     isProcessing = state.isProcessingPhoto,
-                    onClick = { viewModel.onShutterClick() }
+                    queueCount = state.shotQueue.totalInFlight,
+                    onClick = { viewModel.onShutterClick() },
+                    onQuickBurstStart = { viewModel.startQuickBurst() },
+                    onQuickBurstStop = { viewModel.stopQuickBurst() },
                 )
 
-                // Animated 180-deg Camera Flip Button
                 val flipRot by animateFloatAsState(
                     targetValue = flipSpinCount * 180f,
                     animationSpec = spring(dampingRatio = 0.65f, stiffness = Spring.StiffnessMediumLow),
@@ -864,7 +1137,7 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
                         .size(48.dp)
                         .clip(CircleShape)
                         .background(CardBg)
-                        .border(0.6.dp, DividerLine, CircleShape)
+                        .border(0.7.dp, DividerLine, CircleShape)
                         .clickable {
                             flipSpinCount++
                             viewModel.flipFrontBack()
@@ -878,6 +1151,7 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
                         modifier = Modifier
                             .size(23.dp)
                             .rotate(flipRot)
+                            .graphicsLayer { rotationZ = iconRotDeg }
                     )
                 }
             }
@@ -911,7 +1185,9 @@ private fun IosVideoColorStrip(
         listOf(
             VideoColorOption("Natural", ColorPreset.NATURAL, true, 0xFF30D158),
             VideoColorOption("Standard", ColorPreset.NATURAL, false, 0xFF8E8E93),
-            VideoColorOption("Leica", ColorPreset.LEICA_LOOK, false, 0xFFC49E72),
+            VideoColorOption("Leica Auth", ColorPreset.LEICA_LOOK, false, 0xFFC49E72),
+            VideoColorOption("Leica Vib", ColorPreset.LEICA_VIBRANT, false, 0xFFE63946),
+            VideoColorOption("Leica BW", ColorPreset.LEICA_BW_NATURAL, false, 0xFFD8D8DC),
             VideoColorOption("ZEL", ColorPreset.ZEL_CINEMA, false, 0xFF288FA3),
             VideoColorOption("iPhone", ColorPreset.IPHONE_PRO, false, 0xFF4A90E2),
             VideoColorOption("Sony", ColorPreset.SONY_SCINETONE, false, 0xFFD4A49A),
@@ -1013,7 +1289,7 @@ private fun IosVideoColorStrip(
                     Slider(
                         value = g.presetIntensity,
                         onValueChange = onIntensityChange,
-                        valueRange = 0.25f..1.0f,
+                        valueRange = 0.0f..1.0f,
                         colors = SliderDefaults.colors(
                             thumbColor = IosYellow,
                             activeTrackColor = IosYellow,
@@ -1036,162 +1312,187 @@ private fun IosVideoColorStrip(
 @Composable
 private fun IosTopBar(
     state: LumaUiState,
+    iconRotationDeg: Float,
     videoColorStripOpen: Boolean,
     onToggleFlash: () -> Unit,
     onToggleHdrPlus: () -> Unit,
+    onToggleUltraHdr: () -> Unit,
+    onToggleMotionPhoto: () -> Unit,
     onToggleVideoColorStrip: () -> Unit,
     onToggleAwb: () -> Unit,
     onToggleFocus: () -> Unit,
+    onToggleZsl: () -> Unit,
+    onCycleGrid: () -> Unit,
     onCycleTimer: () -> Unit,
     onTapFormat: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    val awbActive = state.controls.wbAuto
-    val manualFocusActive = !state.controls.autoFocus
-    val hdrPlusActive = state.controls.hdrPlusEnhanced
+    val rotMod = Modifier.graphicsLayer { rotationZ = iconRotationDeg }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(OledBlack)
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = 8.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        // Start group: Flash · HDR+/VideoColor · AWB · F
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-            IosCircleIconButton(
-                active = state.controls.flashTorch,
-                onClick = onToggleFlash
-            ) {
-                Icon(
-                    imageVector = if (state.controls.flashTorch) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
-                    contentDescription = "فلاش",
-                    tint = if (state.controls.flashTorch) IosYellow else TextMain,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
-
-            if (!state.mode.isVideo) {
-                val hdrBg by animateColorAsState(if (hdrPlusActive) IosYellowSoft else CardBg, label = "hdrBg")
-                val hdrBorder by animateColorAsState(if (hdrPlusActive) IosYellow else DividerLine, label = "hdrBorder")
-                Surface(
-                    color = hdrBg,
-                    shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(0.8.dp, hdrBorder),
-                    modifier = Modifier
-                        .height(30.dp)
-                        .clickable(onClick = onToggleHdrPlus)
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.padding(horizontal = 7.dp)
-                    ) {
-                        Text(
-                            text = "HDR+",
-                            color = if (hdrPlusActive) IosYellow else TextMuted,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontFamily = FontFamily.Monospace
+        // User-customizable scrollable quick tools strip (compact 26.dp liquid-glass pills — zero harsh borders or clipping!)
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            state.topBarTools.forEach { tool ->
+                when (tool) {
+                    TopBarTool.FLASH -> {
+                        IosCircleIconButton(active = state.controls.flashTorch, onClick = onToggleFlash) {
+                            Icon(
+                                imageVector = if (state.controls.flashTorch) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
+                                contentDescription = "فلاش",
+                                tint = if (state.controls.flashTorch) IosYellow else TextMain,
+                                modifier = Modifier.size(14.dp).then(rotMod)
+                            )
+                        }
+                    }
+                    TopBarTool.HDR_OR_LOOK -> {
+                        if (!state.mode.isVideo) {
+                            val hdrMode = state.controls.hdrMode
+                            IosTopPillButton(
+                                text = hdrMode.badge,
+                                active = hdrMode != HdrMode.OFF,
+                                iconRotationDeg = iconRotationDeg,
+                                onClick = onToggleHdrPlus
+                            )
+                        } else {
+                            val vcLabel = when {
+                                state.grade.preset == ColorPreset.NATURAL && state.grade.videoNaturalProfile -> "NAT"
+                                state.grade.preset == ColorPreset.NATURAL -> "STD"
+                                state.grade.preset == ColorPreset.APPLE_LOG ||
+                                    state.grade.preset == ColorPreset.SONY_SLOG3 ||
+                                    state.grade.preset == ColorPreset.FLAT_LOG -> "LOG"
+                                else -> state.grade.preset.shortName
+                            }
+                            val vcHighlight = videoColorStripOpen ||
+                                state.grade.preset != ColorPreset.NATURAL ||
+                                state.grade.videoNaturalProfile
+                            IosTopPillButton(
+                                text = vcLabel,
+                                active = vcHighlight,
+                                iconRotationDeg = iconRotationDeg,
+                                onClick = onToggleVideoColorStrip
+                            )
+                        }
+                    }
+                    TopBarTool.ULTRA_HDR -> {
+                        if (!state.mode.isVideo) {
+                            IosTopPillButton(
+                                text = "UHDR",
+                                active = state.controls.ultraHdrEnabled,
+                                iconRotationDeg = iconRotationDeg,
+                                onClick = onToggleUltraHdr
+                            )
+                        }
+                    }
+                    TopBarTool.MOTION_PHOTO -> {
+                        if (!state.mode.isVideo) {
+                            IosTopPillButton(
+                                text = "LIVE",
+                                active = state.controls.motionPhotoEnabled,
+                                iconRotationDeg = iconRotationDeg,
+                                onClick = onToggleMotionPhoto
+                            )
+                        }
+                    }
+                    TopBarTool.AWB -> {
+                        val awbAuto = state.controls.wbAuto
+                        IosTopPillButton(
+                            text = if (awbAuto) "AWB" else "${state.controls.wbKelvin / 100 * 100}K",
+                            active = awbAuto,
+                            iconRotationDeg = iconRotationDeg,
+                            onClick = onToggleAwb
                         )
                     }
-                }
-            } else {
-                val vcLabel = when {
-                    state.grade.preset == ColorPreset.NATURAL && state.grade.videoNaturalProfile -> "NAT"
-                    state.grade.preset == ColorPreset.NATURAL -> "STD"
-                    state.grade.preset == ColorPreset.APPLE_LOG ||
-                        state.grade.preset == ColorPreset.SONY_SLOG3 ||
-                        state.grade.preset == ColorPreset.FLAT_LOG -> "LOG"
-                    else -> state.grade.preset.shortName
-                }
-                val vcHighlight = videoColorStripOpen ||
-                    state.grade.preset != ColorPreset.NATURAL ||
-                    state.grade.videoNaturalProfile
-                val vcBg by animateColorAsState(if (vcHighlight) IosYellowSoft else CardBg, label = "vcPillBg")
-                val vcBorder by animateColorAsState(if (vcHighlight) IosYellow else DividerLine, label = "vcPillBorder")
-                Surface(
-                    color = vcBg,
-                    shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(0.8.dp, vcBorder),
-                    modifier = Modifier
-                        .height(30.dp)
-                        .clickable(onClick = onToggleVideoColorStrip)
-                ) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier.padding(horizontal = 7.dp)
-                    ) {
-                        Text(
-                            text = vcLabel,
-                            color = if (vcHighlight) IosYellow else TextMuted,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontFamily = FontFamily.Monospace
+                    TopBarTool.FOCUS -> {
+                        val mf = !state.controls.autoFocus
+                        IosTopPillButton(
+                            text = if (mf) "MF" else "F",
+                            active = mf,
+                            iconRotationDeg = iconRotationDeg,
+                            onClick = onToggleFocus
                         )
                     }
-                }
-            }
-
-            // Dedicated AWB ON/OFF pill
-            val awbBg by animateColorAsState(if (awbActive) IosYellowSoft else CardBg, label = "awbBg")
-            val awbBorder by animateColorAsState(if (awbActive) IosYellow else DividerLine, label = "awbBorder")
-            Surface(
-                color = awbBg,
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(0.8.dp, awbBorder),
-                modifier = Modifier
-                    .height(30.dp)
-                    .clickable(onClick = onToggleAwb)
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier.padding(horizontal = 7.dp)
-                ) {
-                    Text(
-                        text = if (awbActive) "AWB" else "${state.controls.wbKelvin / 100 * 100}K",
-                        color = if (awbActive) IosYellow else TextMuted,
-                        fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-            }
-
-            // Dedicated F (Focus) pill
-            val focusBg by animateColorAsState(if (manualFocusActive) IosYellowSoft else CardBg, label = "fBg")
-            val focusBorder by animateColorAsState(if (manualFocusActive) IosYellow else DividerLine, label = "fBorder")
-            Surface(
-                color = focusBg,
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(0.8.dp, focusBorder),
-                modifier = Modifier
-                    .height(30.dp)
-                    .clickable(onClick = onToggleFocus)
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier.padding(horizontal = 8.dp)
-                ) {
-                    Text(
-                        text = if (manualFocusActive) "MF" else "F",
-                        color = if (manualFocusActive) IosYellow else TextMain,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
+                    TopBarTool.ZSL -> {
+                        if (!state.mode.isVideo) {
+                            IosTopPillButton(
+                                text = "ZSL",
+                                active = state.controls.zslPreBufferEnabled,
+                                iconRotationDeg = iconRotationDeg,
+                                onClick = onToggleZsl
+                            )
+                        }
+                    }
+                    TopBarTool.GRID -> {
+                        val gridOn = state.controls.showGrid && state.controls.gridStyle != GridStyle.OFF
+                        IosCircleIconButton(active = gridOn, onClick = onCycleGrid) {
+                            Icon(
+                                imageVector = Icons.Rounded.GridOn,
+                                contentDescription = "الشبكة",
+                                tint = if (gridOn) IosYellow else TextMuted,
+                                modifier = Modifier.size(13.5.dp).then(rotMod)
+                            )
+                        }
+                    }
+                    TopBarTool.TIMER -> {
+                        val timerActive = state.timerMode != TimerMode.OFF
+                        Surface(
+                            color = if (timerActive) Color(0x2AFFFFFF) else Color(0x14FFFFFF),
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(0.5.dp, if (timerActive) Color(0x28FFFFFF) else Color(0x16FFFFFF)),
+                            modifier = Modifier
+                                .height(26.dp)
+                                .clickable(enabled = !state.isRecording, onClick = onCycleTimer)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Timer,
+                                    contentDescription = "مؤقت",
+                                    tint = if (timerActive) IosYellow else TextMuted,
+                                    modifier = Modifier.size(13.dp).then(rotMod)
+                                )
+                                if (timerActive) {
+                                    Text(
+                                        text = state.timerMode.label,
+                                        color = IosYellow,
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        style = TabularNumStyle,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // Center Live Format / REC Pill
-        val pillBg by animateColorAsState(if (state.isRecording) IosRed else CardBg, label = "pillBg")
+        // Live Format / REC Pill (compact 26.dp tabular digits — zero jitter!)
+        val pillBg by animateColorAsState(if (state.isRecording) IosRed else Color(0x18FFFFFF), label = "pillBg")
         Surface(
             color = pillBg,
             shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(0.6.dp, if (state.isRecording) IosRed else DividerLine),
+            border = BorderStroke(0.5.dp, if (state.isRecording) IosRed else Color(0x20FFFFFF)),
             modifier = Modifier
-                .height(30.dp)
+                .height(26.dp)
                 .clickable(enabled = !state.isRecording, onClick = onTapFormat)
         ) {
             val isMultiFrameRaw = state.mode == CameraMode.NIGHT_MFNR ||
@@ -1201,52 +1502,67 @@ private fun IosTopBar(
             val text = when {
                 state.isRecording -> "● ${FormatUtils.formatTimecode(state.recordingSec)}"
                 state.mode.isVideo -> "${state.videoQuality.badge}·${state.videoFps.fps}"
+                state.mode == CameraMode.LONG_EXPOSURE -> "LE·${state.controls.longExposureDuration.label}"
+                state.photoFormat == PhotoCaptureFormat.PURE_ZERO -> "ZERO"
                 isMultiFrameRaw -> "${state.photoFormat.badge}·${state.controls.rawBurstFrames}F"
                 else -> state.photoFormat.badge
             }
-            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 8.dp)) {
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 7.5.dp)) {
                 Text(
                     text = text,
                     color = TextMain,
-                    fontSize = 10.sp,
+                    fontSize = 9.sp,
                     fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1
+                    style = TabularNumStyle,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
         }
 
-        // End group: Timer · Settings
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
-            val timerActive = state.timerMode != TimerMode.OFF
-            Surface(
-                color = if (timerActive) IosYellowSoft else CardBg,
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(0.6.dp, if (timerActive) IosYellow else DividerLine),
-                modifier = Modifier
-                    .height(30.dp)
-                    .clickable(enabled = !state.isRecording, onClick = onCycleTimer)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    Icon(
-                        Icons.Rounded.Timer,
-                        contentDescription = "مؤقت",
-                        tint = if (timerActive) IosYellow else TextMuted,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    if (timerActive) {
-                        Text(state.timerMode.label, color = IosYellow, fontSize = 9.5.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                    }
-                }
-            }
+        // Settings button (always pinned!)
+        IosCircleIconButton(active = false, onClick = onOpenSettings) {
+            Icon(
+                Icons.Rounded.Settings,
+                contentDescription = "إعدادات",
+                tint = TextMain,
+                modifier = Modifier.size(14.dp).then(rotMod)
+            )
+        }
+    }
+}
 
-            IosCircleIconButton(active = false, onClick = onOpenSettings) {
-                Icon(Icons.Rounded.Settings, contentDescription = "إعدادات", tint = TextMain, modifier = Modifier.size(16.dp))
-            }
+@Composable
+private fun IosTopPillButton(
+    text: String,
+    active: Boolean,
+    iconRotationDeg: Float,
+    onClick: () -> Unit,
+) {
+    val bg by animateColorAsState(if (active) Color(0x2AFFFFFF) else Color(0x14FFFFFF), label = "tpBg")
+    val border by animateColorAsState(if (active) Color(0x28FFFFFF) else Color(0x16FFFFFF), label = "tpBrd")
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(0.5.dp, border),
+        modifier = Modifier
+            .height(26.dp)
+            .clickable(onClick = onClick)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 7.dp)
+        ) {
+            Text(
+                text = text,
+                color = if (active) IosYellow else TextMuted,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                style = TabularNumStyle,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier.graphicsLayer { rotationZ = iconRotationDeg }
+            )
         }
     }
 }
@@ -1257,15 +1573,15 @@ private fun IosCircleIconButton(
     onClick: () -> Unit,
     content: @Composable () -> Unit,
 ) {
-    val bg by animateColorAsState(if (active) IosYellowSoft else CardBg, label = "icoBg")
-    val border by animateColorAsState(if (active) IosYellow else DividerLine, label = "icoBorder")
+    val bg by animateColorAsState(if (active) Color(0x2AFFFFFF) else Color(0x14FFFFFF), label = "icoBg")
+    val border by animateColorAsState(if (active) Color(0x28FFFFFF) else Color(0x16FFFFFF), label = "icoBorder")
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .size(30.dp)
+            .size(26.dp)
             .clip(CircleShape)
             .background(bg)
-            .border(0.6.dp, border, CircleShape)
+            .border(0.5.dp, border, CircleShape)
             .clickable(onClick = onClick)
     ) {
         content()
@@ -1273,167 +1589,107 @@ private fun IosCircleIconButton(
 }
 
 @Composable
-private fun IosFocusReticle(
-    tapPos: Offset,
-    tapId: Int,
-    vfWidth: Float,
-    evComp: Int,
-    isManualFocus: Boolean,
-    isDraggingEv: Boolean,
-) {
-    val scaleAnim = remember(tapId) { Animatable(1.38f) }
-    LaunchedEffect(tapId) {
-        scaleAnim.animateTo(1.0f, spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium))
-    }
-    val pulseTransition = rememberInfiniteTransition(label = "focusPulse")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.62f,
-        animationSpec = infiniteRepeatable(tween(520), RepeatMode.Reverse),
-        label = "pulseAlpha"
-    )
-    val sunOnLeft = tapPos.x > vfWidth * 0.72f
-
-    Box(
-        modifier = Modifier
-            .offset { IntOffset((tapPos.x - 42.dp.toPx()).roundToInt(), (tapPos.y - 42.dp.toPx()).roundToInt()) }
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (sunOnLeft) {
-                IosEvSunRail(evComp = evComp, active = isDraggingEv)
-            }
-
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Box(
-                    modifier = Modifier
-                        .size(72.dp)
-                        .scale(scaleAnim.value)
-                        .alpha(if (isDraggingEv) 1f else pulseAlpha)
-                ) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val s = size.width
-                        val stroke = 1.6.dp.toPx()
-                        val tick = 7.dp.toPx()
-                        drawRect(color = IosYellow, style = androidx.compose.ui.graphics.drawscope.Stroke(width = stroke))
-                        // Authentic iOS 4 inner crosshair ticks
-                        drawLine(IosYellow, Offset(s / 2f, 0f), Offset(s / 2f, tick), stroke)
-                        drawLine(IosYellow, Offset(s / 2f, s - tick), Offset(s / 2f, s), stroke)
-                        drawLine(IosYellow, Offset(0f, s / 2f), Offset(tick, s / 2f), stroke)
-                        drawLine(IosYellow, Offset(s - tick, s / 2f), Offset(s, s / 2f), stroke)
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-                Surface(
-                    color = GlassDark,
-                    shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(0.5.dp, IosYellow.copy(alpha = 0.55f))
-                ) {
-                    val evStr = if (evComp != 0) " · ${if (evComp > 0) "+" else ""}$evComp" else ""
-                    Text(
-                        text = (if (isManualFocus) "MF" else "AF") + evStr,
-                        color = IosYellow,
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                    )
-                }
-            }
-
-            if (!sunOnLeft) {
-                IosEvSunRail(evComp = evComp, active = isDraggingEv)
-            }
-        }
-    }
-}
-
-@Composable
-private fun IosEvSunRail(evComp: Int, active: Boolean) {
-    val norm = ((evComp + 12) / 24f).coerceIn(0f, 1f)
-    Box(
-        contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .width(20.dp)
-            .height(82.dp)
-    ) {
-        if (active || evComp != 0) {
-            Box(
-                modifier = Modifier
-                    .width(1.2.dp)
-                    .height(74.dp)
-                    .background(IosYellow.copy(alpha = 0.65f))
-            )
-        }
-        val yOffsetDp = ((0.5f - norm) * 56f).dp
-        Icon(
-            Icons.Rounded.WbSunny,
-            contentDescription = "EV",
-            tint = IosYellow,
-            modifier = Modifier
-                .offset(y = yOffsetDp)
-                .size(16.dp)
-        )
-    }
-}
-
-@Composable
 private fun IosQuickAwbBar(
     kelvin: Int,
+    tint: Float,
     onKelvinChange: (Int) -> Unit,
+    onTintChange: (Float) -> Unit,
     onReEnableAwb: () -> Unit,
 ) {
     Surface(
         color = GlassDark,
         shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(0.6.dp, DividerLine),
+        border = BorderStroke(0.7.dp, DividerLine),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Text(
-                text = "${kelvin}K",
-                color = IosYellow,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier.width(44.dp)
-            )
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(28.dp),
-                contentAlignment = Alignment.Center
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                Text(
+                    text = "${kelvin}K",
+                    color = IosYellow,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = TabularNumStyle,
+                    modifier = Modifier.width(46.dp)
+                )
                 Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(
-                            Brush.horizontalGradient(
-                                listOf(Color(0xFF5EA8FF), Color(0xFFFFFFFF), Color(0xFFFFA94D))
+                    modifier = Modifier.weight(1f).height(26.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(Color(0xFF5EA8FF), Color(0xFFFFFFFF), Color(0xFFFFA94D))
+                                )
                             )
-                        )
-                )
-                Slider(
-                    value = kelvin.toFloat(),
-                    onValueChange = { onKelvinChange((it / 50f).roundToInt() * 50) },
-                    valueRange = 2500f..8500f,
-                    colors = SliderDefaults.colors(
-                        thumbColor = IosYellow,
-                        activeTrackColor = Color.Transparent,
-                        inactiveTrackColor = Color.Transparent
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
+                    )
+                    Slider(
+                        value = kelvin.toFloat(),
+                        onValueChange = { onKelvinChange((it / 50f).roundToInt() * 50) },
+                        valueRange = 2500f..8500f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = IosYellow,
+                            activeTrackColor = Color.Transparent,
+                            inactiveTrackColor = Color.Transparent
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                CleanChip("AWB", false, onClick = onReEnableAwb)
             }
-            CleanChip("AWB", false, onClick = onReEnableAwb)
+            // Green <-> Magenta Tint fine balance bar
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val tintPct = (tint * 100f).roundToInt()
+                Text(
+                    text = "T ${if (tintPct > 0) "+" else ""}$tintPct",
+                    color = if (abs(tintPct) > 2) IosYellow else TextMuted,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = TabularNumStyle,
+                    modifier = Modifier.width(46.dp)
+                )
+                Box(
+                    modifier = Modifier.weight(1f).height(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.5.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(Color(0xFF34C759), Color(0xFFFFFFFF), Color(0xFFFF2D8B))
+                                )
+                            )
+                    )
+                    Slider(
+                        value = tint.coerceIn(-1f, 1f),
+                        onValueChange = onTintChange,
+                        valueRange = -1f..1f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = IosYellow,
+                            activeTrackColor = Color.Transparent,
+                            inactiveTrackColor = Color.Transparent
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                CleanChip("0", abs(tint) < 0.03f) { onTintChange(0f) }
+            }
         }
     }
 }
@@ -1443,45 +1699,52 @@ private fun IosQuickFocusDepthBar(
     focusDistance: Float,
     maxFocus: Float,
     peakingEnabled: Boolean,
+    loupeZoom: Float,
+    loupeActive: Boolean,
     onFocusChange: (Float) -> Unit,
+    onDragStateChanged: (Boolean) -> Unit,
+    onHapticTick: () -> Unit,
+    onToggleLoupeZoom: () -> Unit,
     onTogglePeaking: () -> Unit,
     onBackToAf: () -> Unit,
 ) {
     Surface(
         color = GlassDark,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(0.6.dp, IosYellow.copy(alpha = 0.45f)),
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(0.7.dp, IosYellow.copy(alpha = if (loupeActive) 0.85f else 0.45f)),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text("∞", color = TextMuted, fontSize = 14.sp, fontWeight = FontWeight.Bold)
-            Slider(
-                value = focusDistance.coerceIn(0f, maxFocus),
-                onValueChange = onFocusChange,
-                valueRange = 0f..maxFocus,
-                colors = SliderDefaults.colors(
-                    thumbColor = IosYellow,
-                    activeTrackColor = IosYellow,
-                    inactiveTrackColor = CardBg
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .height(28.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = if (focusDistance < 0.08f) "MF · ∞" else "MF · ${"%.2f".format(focusDistance)}D",
+                    color = IosYellow,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = TabularNumStyle
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    CleanChip("${loupeZoom.roundToInt()}x Loupe", loupeActive, onClick = onToggleLoupeZoom)
+                    CleanChip("Peak", peakingEnabled, onClick = onTogglePeaking)
+                    CleanChip("AF", false, onClick = onBackToAf)
+                }
+            }
+            HapticRotaryDial(
+                label = "∞  ←  التركيز اليدوي  →  Macro",
+                valueText = if (focusDistance < 0.08f) "∞" else "${"%.1f".format(focusDistance)}",
+                normalizedValue = (focusDistance / maxFocus.coerceAtLeast(0.1f)).coerceIn(0f, 1f),
+                tickCount = 45,
+                onValueChange = { norm -> onFocusChange(norm * maxFocus) },
+                onHapticTick = onHapticTick,
+                onDragStateChanged = onDragStateChanged,
             )
-            Text(
-                text = "%.1f".format(focusDistance),
-                color = IosYellow,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier.width(26.dp)
-            )
-            CleanChip("Peak", peakingEnabled, onClick = onTogglePeaking)
-            CleanChip("AF", false, onClick = onBackToAf)
         }
     }
 }
@@ -1492,134 +1755,40 @@ private fun IosZoomWheelSlider(
     maxZoom: Float,
     onZoomChange: (Float) -> Unit,
 ) {
-    Surface(
-        color = GlassDark,
-        shape = RoundedCornerShape(999.dp),
-        border = BorderStroke(0.6.dp, DividerLine),
-        modifier = Modifier.fillMaxWidth(0.88f)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+        Surface(
+            color = GlassDark,
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(0.7.dp, DividerLine),
+            modifier = Modifier.fillMaxWidth(0.90f)
         ) {
-            Text("1x", color = TextMuted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-            Slider(
-                value = zoom.coerceIn(1f, maxZoom),
-                onValueChange = onZoomChange,
-                valueRange = 1f..maxZoom,
-                colors = SliderDefaults.colors(
-                    thumbColor = IosYellow,
-                    activeTrackColor = IosYellow,
-                    inactiveTrackColor = CardBg
-                ),
-                modifier = Modifier
-                    .weight(1f)
-                    .height(28.dp)
-            )
-            Text(
-                text = "${"%.1f".format(zoom)}x",
-                color = IosYellow,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier.width(34.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun IosZoomCapsule(
-    activeZoom: Float,
-    maxZoom: Float,
-    hasUltrawide: Boolean,
-    isFront: Boolean,
-    wheelOpen: Boolean,
-    onSelectZoom: (Float) -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val items = remember(hasUltrawide, isFront, maxZoom) {
-        if (isFront) {
-            listOf(1f)
-        } else {
-            buildList {
-                if (hasUltrawide) add(0.6f)
-                add(1f)
-                if (maxZoom >= 1.95f) add(2f)
-                if (maxZoom >= 2.95f) add(3f)
-                if (maxZoom >= 4.95f) add(5f)
-                if (maxZoom >= 9.95f) {
-                    add(10f)
-                } else if (maxZoom >= 7.5f) {
-                    add(maxZoom.toInt().toFloat())
-                }
-            }
-        }
-    }
-    val selectedIdx = remember(items, activeZoom) {
-        var bestIdx = 0
-        var bestDist = Float.MAX_VALUE
-        items.forEachIndexed { idx, z ->
-            val d = abs(activeZoom - z)
-            if (d < bestDist) {
-                bestDist = d
-                bestIdx = idx
-            }
-        }
-        bestIdx
-    }
-
-    Surface(
-        color = GlassPill,
-        shape = RoundedCornerShape(999.dp),
-        border = BorderStroke(0.6.dp, if (wheelOpen) IosYellow.copy(alpha = 0.65f) else DividerLine),
-        modifier = modifier
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.5.dp),
-            horizontalArrangement = Arrangement.spacedBy(3.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            items.forEachIndexed { idx, z ->
-                val isSelected = idx == selectedIdx
-                val bg by animateColorAsState(if (isSelected) Color(0xFF2C2C2E) else Color.Transparent, label = "zBg")
-                val scale by animateFloatAsState(
-                    targetValue = if (isSelected) 1.07f else 0.94f,
-                    animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
-                    label = "zScale"
-                )
-                val label = when {
-                    isSelected && activeZoom >= 1f -> {
-                        val rounded = (activeZoom * 10f).roundToInt() / 10f
-                        if (abs(rounded - rounded.toInt()) < 0.05f) "${rounded.toInt()}x" else "${"%.1f".format(rounded)}x"
-                    }
-                    z == 0.6f -> if (isSelected) ".6x" else ".6"
-                    else -> "${z.toInt()}"
-                }
-                Box(
-                    contentAlignment = Alignment.Center,
+            Row(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("1x", color = TextMuted, fontSize = 10.sp, style = TabularNumStyle)
+                Slider(
+                    value = zoom.coerceIn(1f, maxZoom),
+                    onValueChange = onZoomChange,
+                    valueRange = 1f..maxZoom,
+                    colors = SliderDefaults.colors(
+                        thumbColor = IosYellow,
+                        activeTrackColor = IosYellow,
+                        inactiveTrackColor = CardBg
+                    ),
                     modifier = Modifier
-                        .size(if (isSelected) 34.dp else 28.dp)
-                        .scale(scale)
-                        .clip(CircleShape)
-                        .background(bg)
-                        .border(
-                            if (isSelected) 0.8.dp else 0.dp,
-                            if (isSelected) IosYellow.copy(alpha = 0.60f) else Color.Transparent,
-                            CircleShape
-                        )
-                        .clickable { onSelectZoom(z) }
-                ) {
-                    Text(
-                        text = label,
-                        color = if (isSelected) IosYellow else TextMain.copy(alpha = 0.86f),
-                        fontSize = if (isSelected) 10.sp else 9.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1
-                    )
-                }
+                        .weight(1f)
+                        .height(28.dp)
+                )
+                Text(
+                    text = "${"%.1f".format(zoom)}x",
+                    color = IosYellow,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = TabularNumStyle,
+                    modifier = Modifier.width(38.dp)
+                )
             }
         }
     }
@@ -1630,17 +1799,24 @@ private fun IosShutterButton(
     isVideo: Boolean,
     isRecording: Boolean,
     isProcessing: Boolean = false,
+    queueCount: Int = 0,
     onClick: () -> Unit,
+    onQuickBurstStart: () -> Unit = {},
+    onQuickBurstStop: () -> Unit = {},
 ) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
+    val currentOnClick by rememberUpdatedState(onClick)
+    val currentOnBurstStart by rememberUpdatedState(onQuickBurstStart)
+    val currentOnBurstStop by rememberUpdatedState(onQuickBurstStop)
+    var pressed by remember { mutableStateOf(false) }
+    var quickBursting by remember { mutableStateOf(false) }
+
     val pressScale by animateFloatAsState(
-        targetValue = if (pressed) 0.88f else 1.0f,
+        targetValue = if (quickBursting) 0.84f else if (pressed) 0.89f else 1.0f,
         animationSpec = spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessMedium),
         label = "shutterScale"
     )
     val innerSize by animateDpAsState(
-        targetValue = if (isRecording) 28.dp else if (isProcessing) 54.dp else 60.dp,
+        targetValue = if (isRecording) 28.dp else if (isProcessing || quickBursting) 55.dp else 60.dp,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium),
         label = "shutterSize"
     )
@@ -1652,10 +1828,11 @@ private fun IosShutterButton(
     val innerColor by animateColorAsState(
         targetValue = when {
             isVideo -> IosRed
-            isProcessing -> IosYellow.copy(alpha = 0.92f)
+            quickBursting -> IosYellow
+            isProcessing -> IosYellow.copy(alpha = 0.94f)
             else -> Color.White
         },
-        animationSpec = tween(180),
+        animationSpec = tween(160),
         label = "shutterColor"
     )
     Box(
@@ -1663,19 +1840,66 @@ private fun IosShutterButton(
         modifier = Modifier
             .size(76.dp)
             .clip(CircleShape)
-            .border(3.5.dp, if (isProcessing) Color.White.copy(alpha = 0.28f) else Color.White, CircleShape)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
+            .border(
+                3.5.dp,
+                when {
+                    quickBursting -> IosYellow
+                    isProcessing -> Color.White.copy(alpha = 0.28f)
+                    else -> Color.White
+                },
+                CircleShape
+            )
+            .pointerInput(isVideo, isRecording) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    pressed = true
+                    if (isVideo || isRecording) {
+                        val up = waitForUpOrCancellation()
+                        pressed = false
+                        if (up != null) currentOnClick()
+                    } else {
+                        try {
+                            withTimeout(360L) {
+                                val up = waitForUpOrCancellation()
+                                pressed = false
+                                if (up != null) currentOnClick()
+                            }
+                        } catch (_: PointerEventTimeoutCancellationException) {
+                            quickBursting = true
+                            currentOnBurstStart()
+                            try {
+                                waitForUpOrCancellation()
+                            } finally {
+                                quickBursting = false
+                                pressed = false
+                                currentOnBurstStop()
+                            }
+                        }
+                    }
+                }
+            }
     ) {
         if (isProcessing) {
             ShutterLoadingArc()
         }
         Box(
+            contentAlignment = Alignment.Center,
             modifier = Modifier
                 .size(innerSize)
                 .scale(pressScale)
                 .clip(RoundedCornerShape(innerCorner))
                 .background(innerColor)
-        )
+        ) {
+            if (!isVideo && queueCount >= 2) {
+                Text(
+                    text = "$queueCount",
+                    color = Color.Black,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    style = TabularNumStyle
+                )
+            }
+        }
     }
 }
 
@@ -1763,20 +1987,63 @@ private fun FiltersTabContent(
     onSelectCategory: (FilterCategory) -> Unit,
     onSelectPreset: (ColorPreset) -> Unit,
     onIntensityChange: (Float) -> Unit,
+    onVignetteChange: (Float) -> Unit,
+    onGrainChange: (Float) -> Unit,
+    onHalationChange: (Float) -> Unit,
+    onSelectStylePalette: (PhotographicStylePalette) -> Unit,
+    onDragStyleToneColor: (Float, Float) -> Unit,
+    onStyleWarmthChange: (Float) -> Unit,
+    onResetStyle: () -> Unit,
+    onDetentTick: () -> Unit,
     onImportLut: () -> Unit,
     onClearLut: () -> Unit,
     onLutIntensityChange: (Float) -> Unit,
     onToggleDisplayLutOnly: (Boolean) -> Unit,
 ) {
+    var showStylePad2D by remember { mutableStateOf(false) }
+    val g = state.grade
+
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        // Sub-tab switch: Optical 33³ 3D LUT Looks vs iOS 2D Tone × Color Photographic Styles Pad
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
+            CleanChip(
+                text = "لايكا وأفلام 3D LUT",
+                selected = !showStylePad2D,
+                onClick = { showStylePad2D = false }
+            )
+            CleanChip(
+                text = "ستايل iOS (2D Pad)",
+                selected = showStylePad2D,
+                onClick = { showStylePad2D = true }
+            )
+            Spacer(Modifier.weight(1f))
+            CleanChip(
+                text = if (g.activeLutName != null) "LUT ✓" else "+ .cube",
+                selected = g.activeLutName != null,
+                onClick = onImportLut
+            )
+        }
+
+        if (showStylePad2D) {
+            PhotographicStylePad2D(
+                selectedPalette = g.stylePalette,
+                styleTone = g.styleTone,
+                styleColor = g.styleColor,
+                warmth = g.warmth,
+                onSelectPalette = onSelectStylePalette,
+                onDragToneColor = onDragStyleToneColor,
+                onWarmthChange = onStyleWarmthChange,
+                onReset = onResetStyle,
+                onDetentTick = onDetentTick,
+            )
+        } else {
             Row(
                 modifier = Modifier
-                    .weight(1f)
+                    .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -1784,64 +2051,89 @@ private fun FiltersTabContent(
                     CleanChip(cat.labelAr, selectedCategory == cat) { onSelectCategory(cat) }
                 }
             }
-            CleanChip(
-                text = if (state.grade.activeLutName != null) "LUT ✓" else "+ .cube",
-                selected = state.grade.activeLutName != null,
-                onClick = onImportLut
-            )
-        }
 
-        val presets = ColorPreset.entries.filter { it.category == selectedCategory }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            presets.forEach { p ->
-                val sel = state.grade.preset == p
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier
-                        .width(66.dp)
-                        .clickable { onSelectPreset(p) }
-                ) {
-                    Box(
+            val presets = ColorPreset.entries.filter { it.category == selectedCategory }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                presets.forEach { p ->
+                    val sel = g.preset == p
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
-                            .size(54.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Brush.linearGradient(listOf(Color(p.swatchHex1), Color(p.swatchHex2))))
-                            .border(if (sel) 2.dp else 0.6.dp, if (sel) IosYellow else DividerLine, RoundedCornerShape(14.dp)),
-                        contentAlignment = Alignment.Center
+                            .width(68.dp)
+                            .clickable { onSelectPreset(p) }
                     ) {
-                        Text(p.shortName, color = Color.White, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                        Box(
+                            modifier = Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Brush.linearGradient(listOf(Color(p.swatchHex1), Color(p.swatchHex2))))
+                                .border(if (sel) 2.dp else 0.6.dp, if (sel) IosYellow else DividerLine, RoundedCornerShape(14.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = p.shortName,
+                                color = Color.White,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1
+                            )
+                            if (p.assetLutPath != null) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(3.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(Color.Black.copy(alpha = 0.65f))
+                                        .padding(horizontal = 3.dp, vertical = 0.5.dp)
+                                ) {
+                                    Text(
+                                        text = "33³",
+                                        color = IosYellow,
+                                        fontSize = 7.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        style = TabularNumStyle
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = p.nameAr,
+                            color = if (sel) IosYellow else TextMuted,
+                            fontSize = 9.5.sp,
+                            maxLines = 1
+                        )
                     }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = p.nameAr,
-                        color = if (sel) IosYellow else TextMuted,
-                        fontSize = 10.sp,
-                        maxLines = 1
-                    )
                 }
+            }
+
+            if (g.preset != ColorPreset.NATURAL) {
+                CleanSlider("قوة الفلتر", "${(g.presetIntensity * 100).roundToInt()}%", g.presetIntensity, 0f..1f, onIntensityChange)
+            }
+            if (g.preset != ColorPreset.NATURAL || g.vignette > 0.005f || g.grain > 0.005f || g.halation > 0.005f) {
+                CleanSlider("تظليل الزوايا البصري (Vignette)", "${(g.vignette * 100).roundToInt()}%", g.vignette, 0f..1f, onVignetteChange)
+                CleanSlider("تحبيب الفيلم (Grain)", "${(g.grain * 100).roundToInt()}%", g.grain, 0f..1f, onGrainChange)
+                CleanSlider("هالة الإضاءة (Halation)", "${(g.halation * 100).roundToInt()}%", g.halation, 0f..1f, onHalationChange)
             }
         }
 
-        if (state.grade.preset != ColorPreset.NATURAL) {
-            CleanSlider("قوة الفلتر", "${(state.grade.presetIntensity * 100).roundToInt()}%", state.grade.presetIntensity, 0f..1f, onIntensityChange)
-        }
-
-        if (state.grade.activeLutName != null) {
+        if (g.activeLutName != null) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text("LUT: ${state.grade.activeLutName}", color = IosYellow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                Text("LUT: ${g.activeLutName}", color = IosYellow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 CleanChip("إزالة", false, onClick = onClearLut)
             }
-            CleanSlider("قوة LUT", "${(state.grade.lutIntensity * 100).roundToInt()}%", state.grade.lutIntensity, 0f..1f, onLutIntensityChange)
-            CleanSwitchRow("معاينة LUT فقط", state.grade.displayLutOnly, onChange = onToggleDisplayLutOnly)
+            CleanSlider("قوة LUT", "${(g.lutIntensity * 100).roundToInt()}%", g.lutIntensity, 0f..1f, onLutIntensityChange)
+            CleanSwitchRow("معاينة LUT فقط", g.displayLutOnly, onChange = onToggleDisplayLutOnly)
         }
     }
 }
@@ -1951,14 +2243,28 @@ private fun ManualTabContent(
                     border = BorderStroke(0.8.dp, if (sel) IosYellow else Color.Transparent),
                     modifier = Modifier
                         .weight(1f)
-                        .clickable { onSelectDial(d) }
+                        .clickable {
+                            viewModel.playUiTap()
+                            onSelectDial(d)
+                        }
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.padding(vertical = 7.dp)
                     ) {
-                        Text(d.label, color = if (sel) IosYellow else TextMain, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                        Text(if (isAuto) "AUTO" else "MAN", color = if (isAuto) TextMuted else IosYellow, fontSize = 8.sp, fontFamily = FontFamily.Monospace)
+                        Text(
+                            text = d.label,
+                            color = if (sel) IosYellow else TextMain,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = TabularNumStyle,
+                        )
+                        Text(
+                            text = if (isAuto) "AUTO" else "MAN",
+                            color = if (isAuto) TextMuted else IosYellow,
+                            fontSize = 8.sp,
+                            style = TabularNumStyle,
+                        )
                     }
                 }
             }
@@ -1966,18 +2272,38 @@ private fun ManualTabContent(
 
         when (activeDial) {
             ManualDial.ISO -> {
-                val minIso = (lens?.isoRange?.lower ?: 50).toFloat()
-                val maxIso = (lens?.isoRange?.upper ?: 6400).coerceAtMost(12800).toFloat()
-                CleanSwitchRow("ISO تلقائي", c.autoExposure) { v -> viewModel.updateControls { it.copy(autoExposure = v) } }
+                val minIso = (lens?.isoRange?.lower ?: 50).coerceAtLeast(25).toDouble()
+                val maxIso = (lens?.isoRange?.upper ?: 6400).coerceAtMost(12800).coerceAtLeast(400).toDouble()
+                CleanSwitchRow("ISO تلقائي", c.autoExposure) { v -> viewModel.setAutoExposure(v) }
                 if (!c.autoExposure) {
-                    CleanSlider("ISO", "${c.iso}", c.iso.toFloat(), minIso..maxIso) { v ->
-                        viewModel.updateControls { it.copy(autoExposure = false, iso = v.roundToInt()) }
-                    }
+                    val isoNorm = ((kotlin.math.ln(c.iso.toDouble().coerceIn(minIso, maxIso)) - kotlin.math.ln(minIso)) /
+                        (kotlin.math.ln(maxIso) - kotlin.math.ln(minIso)).coerceAtLeast(0.01)).toFloat().coerceIn(0f, 1f)
+                    HapticRotaryDial(
+                        label = "ISO",
+                        valueText = "ISO ${c.iso}",
+                        normalizedValue = isoNorm,
+                        tickCount = 40,
+                        onValueChange = { norm ->
+                            val rawIso = (minIso * (maxIso / minIso).pow(norm.toDouble())).roundToInt()
+                            val snapped = when {
+                                rawIso < 200 -> ((rawIso + 5) / 10) * 10
+                                rawIso < 1000 -> ((rawIso + 25) / 50) * 50
+                                else -> ((rawIso + 50) / 100) * 100
+                            }.coerceIn(minIso.toInt(), maxIso.toInt())
+                            viewModel.updateControls { it.copy(autoExposure = false, iso = snapped) }
+                        },
+                        onHapticTick = { viewModel.playDialDetent() },
+                    )
                 }
             }
             ManualDial.SHUTTER -> {
-                CleanSwitchRow("شتر تلقائي", c.autoExposure) { v -> viewModel.updateControls { it.copy(autoExposure = v) } }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                val minExp = (lens?.exposureRangeNs?.lower ?: 100_000L).coerceAtLeast(50_000L).toDouble()
+                val maxExp = (lens?.exposureRangeNs?.upper ?: 1_000_000_000L).coerceAtMost(2_000_000_000L).toDouble().coerceAtLeast(minExp * 2.0)
+                CleanSwitchRow("شتر تلقائي", c.autoExposure) { v -> viewModel.setAutoExposure(v) }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     ShutterAngle.entries.forEach { ang ->
                         CleanChip(ang.label, !c.autoExposure && c.useShutterAngle && c.shutterAngle == ang) {
                             viewModel.playUiTap()
@@ -1986,38 +2312,113 @@ private fun ManualTabContent(
                     }
                 }
                 if (!c.autoExposure) {
-                    val expLog = ((kotlin.math.ln(c.shutterSpeedNs.coerceAtLeast(100_000L).toDouble()) - kotlin.math.ln(100_000.0)) /
-                        (kotlin.math.ln(1_000_000_000.0) - kotlin.math.ln(100_000.0))).toFloat().coerceIn(0f, 1f)
-                    CleanSlider("الشتر", FormatUtils.formatShutter(c.shutterSpeedNs), expLog, 0f..1f) { t ->
-                        val ns = (100_000.0 * (10000.0).pow(t.toDouble())).toLong()
-                        viewModel.updateControls { it.copy(autoExposure = false, useShutterAngle = false, shutterSpeedNs = ns) }
-                    }
+                    val curExp = c.shutterSpeedNs.toDouble().coerceIn(minExp, maxExp)
+                    val expLog = ((kotlin.math.ln(curExp) - kotlin.math.ln(minExp)) /
+                        (kotlin.math.ln(maxExp) - kotlin.math.ln(minExp)).coerceAtLeast(0.01)).toFloat().coerceIn(0f, 1f)
+                    HapticRotaryDial(
+                        label = "سرعة الغالق (Shutter)",
+                        valueText = FormatUtils.formatShutter(c.shutterSpeedNs),
+                        normalizedValue = expLog,
+                        tickCount = 48,
+                        onValueChange = { t ->
+                            val ns = (minExp * (maxExp / minExp).pow(t.toDouble())).toLong()
+                                .coerceIn(minExp.toLong(), maxExp.toLong())
+                            viewModel.updateControls { it.copy(autoExposure = false, useShutterAngle = false, shutterSpeedNs = ns) }
+                        },
+                        onHapticTick = { viewModel.playDialDetent() },
+                    )
                 }
             }
             ManualDial.FOCUS -> {
                 val maxF = (lens?.minFocusDistance ?: 10f).coerceAtLeast(1f)
                 CleanSwitchRow("AF تلقائي", c.autoFocus) { v ->
+                    if (v) viewModel.setManualFocusLoupeActive(false)
                     viewModel.updateControls { it.copy(autoFocus = v) }
                 }
-                if (!c.autoFocus) {
-                    CleanSlider("F", "%.2f".format(c.focusDistance), c.focusDistance, 0f..maxF) { v ->
-                        viewModel.setManualFocusDistance(v)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    val loupeLabel = if (state.mfLoupePreferredZoom >= 3.5f) "عدسة 4x" else "عدسة 2x"
+                    CleanChip(loupeLabel, state.mfLoupeActive) {
+                        viewModel.toggleMfLoupePreferredZoom()
                     }
+                    CleanChip("Focus Peak", state.grade.focusPeaking) {
+                        viewModel.playUiTap()
+                        viewModel.updateGrade { it.copy(focusPeaking = !it.focusPeaking) }
+                    }
+                }
+                if (!c.autoFocus) {
+                    val focusNorm = (c.focusDistance / maxF).coerceIn(0f, 1f)
+                    val labelDist = if (c.focusDistance < 0.08f) "∞" else "${"%.2f".format(c.focusDistance)} D"
+                    HapticRotaryDial(
+                        label = "التركيز اليدوي (MF · اسحب للمكبر)",
+                        valueText = labelDist,
+                        normalizedValue = focusNorm,
+                        tickCount = 45,
+                        onValueChange = { norm -> viewModel.setManualFocusDistance(norm * maxF) },
+                        onHapticTick = { viewModel.playDialDetent() },
+                        onDragStateChanged = { dragging -> viewModel.setManualFocusLoupeActive(dragging) },
+                    )
                 }
             }
             ManualDial.WB -> {
                 CleanSwitchRow("AWB تلقائي", c.wbAuto) { v ->
-                    viewModel.updateControls { it.copy(wbAuto = v) }
+                    if (v != c.wbAuto) viewModel.toggleAwb()
                 }
                 if (!c.wbAuto) {
-                    CleanSlider("Kelvin", "${c.wbKelvin}K", c.wbKelvin.toFloat(), 2500f..8500f) { v ->
-                        viewModel.setWbKelvin((v / 50f).roundToInt() * 50)
+                    val kNorm = ((c.wbKelvin - 2500f) / 6000f).coerceIn(0f, 1f)
+                    HapticRotaryDial(
+                        label = "حرارة اللون (Kelvin)",
+                        valueText = "${c.wbKelvin}K",
+                        normalizedValue = kNorm,
+                        tickCount = 40,
+                        accentBrush = Brush.horizontalGradient(
+                            listOf(Color(0xFF4BA3FF), Color(0xFFFFFFFF), Color(0xFFFFA844))
+                        ),
+                        onValueChange = { norm ->
+                            val k = (2500f + norm * 6000f)
+                            viewModel.setWbKelvin((k / 50f).roundToInt() * 50)
+                        },
+                        onHapticTick = { viewModel.playDialDetent() },
+                    )
+                    val tintNorm = ((c.wbTint + 1f) * 0.5f).coerceIn(0f, 1f)
+                    val tintTxt = when {
+                        abs(c.wbTint) < 0.03f -> "0"
+                        c.wbTint > 0f -> "+${(c.wbTint * 100f).roundToInt()}M"
+                        else -> "${(c.wbTint * 100f).roundToInt()}G"
                     }
+                    HapticRotaryDial(
+                        label = "صبغة اللون (Green ↔ Magenta)",
+                        valueText = tintTxt,
+                        normalizedValue = tintNorm,
+                        tickCount = 30,
+                        accentBrush = Brush.horizontalGradient(
+                            listOf(Color(0xFF34C759), Color(0xFFFFFFFF), Color(0xFFFF375F))
+                        ),
+                        onValueChange = { norm -> viewModel.setWbTint(norm * 2f - 1f) },
+                        onHapticTick = { viewModel.playDialDetent() },
+                    )
                 }
             }
             ManualDial.EV -> {
-                CleanSlider("EV", "${if (c.evCompensation > 0) "+" else ""}${c.evCompensation}", c.evCompensation.toFloat(), -12f..12f) { v ->
-                    viewModel.updateControls { it.copy(autoExposure = true, evCompensation = v.roundToInt()) }
+                val evNorm = ((c.evCompensation + 12f) / 24f).coerceIn(0f, 1f)
+                val evTxt = "${if (c.evCompensation > 0) "+" else ""}${c.evCompensation}"
+                HapticRotaryDial(
+                    label = "تعويض التعريض (EV)",
+                    valueText = "$evTxt EV",
+                    normalizedValue = evNorm,
+                    tickCount = 24,
+                    onValueChange = { norm ->
+                        val ev = (norm * 24f - 12f).roundToInt().coerceIn(-12, 12)
+                        viewModel.updateControls { it.copy(autoExposure = true, evCompensation = ev) }
+                    },
+                    onHapticTick = { viewModel.playDialDetent() },
+                )
+                if (c.evCompensation != 0) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        CleanChip("تصفير EV", false) {
+                            viewModel.playUiTap()
+                            viewModel.updateControls { it.copy(autoExposure = true, evCompensation = 0) }
+                        }
+                    }
                 }
             }
         }
@@ -2072,6 +2473,9 @@ private fun VideoAndBlackmagicTabContent(state: LumaUiState, viewModel: LumaView
                         viewModel.setVideoEncoder(e)
                     }
                 }
+            }
+            CleanSwitchRow("تثبيت إلكتروني EIS (قص ~1.2x)", state.controls.videoEisEnabled) { _ ->
+                viewModel.toggleVideoEis()
             }
             if (state.videoPipeline == VideoPipelineMode.DIRECT_4K_NATIVE) {
                 CleanSwitchRow("HDR 10-Bit HLG", state.controls.hdr10BitDirect) { v ->
@@ -2157,9 +2561,9 @@ private fun RawBurstFramesControlCard(
                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                listOf(2, 6, 12, 15, 20, 25, 30).forEach { preset ->
+                listOf(2, 6, 12, 15, 20, 25, 32).forEach { preset ->
                     CleanChip(
-                        text = if (preset == 30) "30 Max" else "$preset",
+                        text = if (preset == 32) "32 Max" else "$preset",
                         selected = clamped == preset
                     ) {
                         onFrameCountChange(preset)
@@ -2182,8 +2586,8 @@ private fun CleanSettingsDialog(
             shape = RoundedCornerShape(24.dp),
             border = BorderStroke(0.6.dp, DividerLine),
             modifier = Modifier
-                .fillMaxWidth(0.92f)
-                .heightIn(max = 580.dp)
+                .fillMaxWidth(0.93f)
+                .heightIn(max = 660.dp)
         ) {
             Column(
                 modifier = Modifier
@@ -2204,11 +2608,11 @@ private fun CleanSettingsDialog(
                             border = BorderStroke(0.6.dp, IosYellow.copy(alpha = 0.6f))
                         ) {
                             Text(
-                                "v14.0.1",
+                                text = "v15.0.0-beta1",
                                 color = IosYellow,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
+                                style = TabularNumStyle,
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                             )
                         }
@@ -2218,22 +2622,164 @@ private fun CleanSettingsDialog(
                     }
                 }
 
+                // Phase 5C: 100% Built-in rodin Native Features Controls (Zero Bundled ML Models!)
+                Surface(
+                    color = CardBg,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                        Text("ميزات POCO X7 Pro الأصلية (Phase 5C Native HAL)", color = IosYellow, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        CleanSlider(
+                            label = "تنعيم البشرة (وضع البورتريه فقط · Portrait Only)",
+                            valueText = if (state.controls.skinSmoothLevel == 0) "OFF" else "${state.controls.skinSmoothLevel}%",
+                            value = state.controls.skinSmoothLevel.toFloat(),
+                            range = 0f..100f,
+                            onChange = { v -> viewModel.setSkinSmoothLevel(v.roundToInt()) }
+                        )
+                        CleanSwitchRow("تتبع الأجسام APU (TrackingAF .dla)", state.controls.objectTrackingEnabled) { _ ->
+                            viewModel.toggleObjectTracking()
+                        }
+                        CleanSwitchRow("تتبع العين APU (Eye Tracking)", state.controls.eyeTrackingEnabled) { _ ->
+                            viewModel.toggleEyeTracking()
+                        }
+                        CleanSwitchRow("عزل الفيديو الأصلي (ID=4 VSDOF 4K)", state.controls.videoBokehEnabled) { _ ->
+                            viewModel.toggleVideoBokeh()
+                        }
+                        CleanSwitchRow("تقليل ضوضاء الفيديو (MTK Video AINR)", state.controls.videoAinrEnabled) { _ ->
+                            viewModel.toggleVideoAinr()
+                        }
+                        CleanSwitchRow("تصحيح تشوه الواسعة 0.6x (Native LDC)", state.controls.ultraWideLdcEnabled) { _ ->
+                            viewModel.toggleUltraWideLdc()
+                        }
+                        CleanSwitchRow("أعلام Xiaomi SDK / MIVI2 (اختبار فك التجميد)", state.controls.nativeSdkUnlockFlags) { _ ->
+                            viewModel.toggleNativeSdkUnlockFlags()
+                        }
+                    }
+                }
+
+                // Phase 5C Honest Live Verification Panel (Working vs Ignored/Blocked by ROM)
+                NativeRodinFeaturesStatusCard(features = state.nativeFeatures)
+
                 RawBurstFramesControlCard(
                     frameCount = state.controls.rawBurstFrames,
                     onFrameCountChange = { n -> viewModel.updateControls { it.copy(rawBurstFrames = n) } }
                 )
 
+                // Phase 5B Computational HDR Tiers & Smart Night Mode Selectors
+                Surface(
+                    color = CardBg,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("مستوى HDR (3-Tier Computational HDR)", color = IosYellow, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            HdrMode.entries.forEach { hm ->
+                                CleanChip("${hm.badge} · ${hm.labelAr}", state.controls.hdrMode == hm) {
+                                    viewModel.setHdrMode(hm)
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = DividerLine)
+                        Text("الوضع الليلي الذكي (Smart Night + Tripod 32F)", color = IosYellow, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            NightModeSetting.entries.forEach { nm ->
+                                CleanChip("${nm.badge} · ${nm.labelAr}", state.controls.nightModeSetting == nm) {
+                                    viewModel.setNightModeSetting(nm)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Grid Style, Anti-banding, and Hardware Volume Key Mapping
+                Surface(
+                    color = CardBg,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("شبكة التكوين (Grid)", color = IosYellow, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            GridStyle.entries.forEach { g ->
+                                CleanChip("${g.badge} ${g.labelAr}", state.controls.gridStyle == g) {
+                                    viewModel.setGridStyle(g)
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = DividerLine)
+                        Text("مقاومة الوميض (Anti-banding)", color = IosYellow, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            AntibandingMode.entries.forEach { ab ->
+                                CleanChip(ab.labelAr, state.controls.antibanding == ab) {
+                                    viewModel.setAntibanding(ab)
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = DividerLine)
+                        Text("وظيفة أزرار الصوت (Volume Keys)", color = IosYellow, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            VolumeKeyAction.entries.forEach { act ->
+                                CleanChip(act.labelAr, state.controls.volumeKeyAction == act) {
+                                    viewModel.setVolumeKeyAction(act)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Core Camera & Phase 5B Computational Switches
                 Surface(
                     color = CardBg,
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        CleanSwitchRow("Ultra HDR (ISO 21496-1 / JPEG_R Gainmap)", state.controls.ultraHdrEnabled) { _ ->
+                            viewModel.toggleUltraHdr()
+                        }
+                        CleanSwitchRow("دمج DNG متعدد الإطارات (16-bit Merged DNG)", state.controls.mergedMultiFrameDng) { _ ->
+                            viewModel.toggleMergedMultiFrameDng()
+                        }
+                        CleanSwitchRow("قياس إضاءة الوجه وحماية البشرة (Face AE)", state.controls.faceAwareMetering) { _ ->
+                            viewModel.toggleFaceAwareMetering()
+                        }
+                        CleanSwitchRow("صورة متحركة (Motion Photo V2)", state.controls.motionPhotoEnabled) { _ ->
+                            viewModel.toggleMotionPhoto()
+                        }
+                        CleanSwitchRow("مستشار المشهد الذكي (اقتراح بضغطة واحدة)", state.controls.aiSceneAdvisorEnabled) { _ ->
+                            viewModel.toggleAiSceneAdvisor()
+                        }
                         CleanSwitchRow("ألوان فيديو طبيعية افتراضياً (Natural)", state.grade.videoNaturalProfile) { v ->
                             viewModel.updateGrade { it.copy(videoNaturalProfile = v) }
                         }
-                        CleanSwitchRow("HDR+ المحسن (LTM + تعدد التعريض)", state.controls.hdrPlusEnhanced) { v ->
-                            viewModel.updateControls { it.copy(hdrPlusEnhanced = v) }
+                        CleanSwitchRow("واجهة Pro السريعة (أداء وبطارية)", state.controls.lightFastUiEnabled) { _ ->
+                            viewModel.toggleLightFastUi()
+                        }
+                        CleanSwitchRow("عرض خارج الإطار (View Outside Frame)", state.controls.viewOutsideFrame) { v ->
+                            viewModel.updateControls { it.copy(viewOutsideFrame = v) }
+                        }
+                        CleanSwitchRow("ZSL استباقي 20fps (التقاط فوري)", state.controls.zslPreBufferEnabled) { _ ->
+                            viewModel.toggleZslPreBuffer()
                         }
                         CleanSwitchRow("أصوات الكاميرا والاهتزاز", state.controls.cameraSoundsEnabled) { v ->
                             viewModel.updateControls { it.copy(cameraSoundsEnabled = v) }
@@ -2244,11 +2790,33 @@ private fun CleanSettingsDialog(
                         CleanSwitchRow("مايكروفون خام Pro Audio", state.controls.proUnprocessedMic) { v ->
                             viewModel.updateControls { it.copy(proUnprocessedMic = v) }
                         }
-                        CleanSwitchRow("الشبكة (Grid)", state.controls.showGrid) { v ->
-                            viewModel.updateControls { it.copy(showGrid = v) }
-                        }
-                        CleanSwitchRow("ميزان الأفق", state.controls.showLevel) { v ->
+                        CleanSwitchRow("ميزان الأفق (Dual-Axis Leveler)", state.controls.showLevel) { v ->
                             viewModel.updateControls { it.copy(showLevel = v) }
+                        }
+                        CleanSwitchRow("إطار الكاميرا المائي (Leica/Hasselblad Frame)", state.controls.cameraFrameEnabled) { _ ->
+                            viewModel.toggleCameraFrame()
+                        }
+                        if (state.controls.cameraFrameEnabled) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(bottom = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                listOf(
+                                    "POCO X7 Pro · LumaPro",
+                                    "LEICA OPTICS · RODIN",
+                                    "Shot on LumaPro",
+                                ).forEach { sig ->
+                                    CleanChip(sig, state.controls.cameraFrameSignature == sig) {
+                                        viewModel.setCameraFrameSignature(sig)
+                                    }
+                                }
+                            }
+                        }
+                        CleanSwitchRow("إشعارات تشخيصية تفصيلية (Debug Toasts)", state.controls.showDebugTelemetry) { v ->
+                            viewModel.updateControls { it.copy(showDebugTelemetry = v) }
                         }
                         CleanSwitchRow("أولوية الروت للفيديو", state.autoRootBoostOnRec) { v ->
                             viewModel.setAutoRootBoostOnRec(v)
@@ -2256,6 +2824,21 @@ private fun CleanSettingsDialog(
                     }
                 }
 
+                // Customizable Top Toolbar
+                CustomizeTopBarSettingsCard(
+                    activeTools = state.topBarTools,
+                    onToggleTool = { viewModel.toggleTopBarTool(it) },
+                    onMoveTool = { tool, delta -> viewModel.moveTopBarTool(tool, delta) },
+                    onReset = { viewModel.resetTopBarTools() },
+                )
+
+                // iPhone-style Preserve Settings
+                PreserveSettingsCard(
+                    config = state.preserveConfig,
+                    onUpdate = { transform -> viewModel.updatePreserveConfig(transform) },
+                )
+
+                // Phase 5B Live HAL & Vulkan 1.3 Q1/2 Diagnostics
                 Surface(
                     color = CardBg,
                     shape = RoundedCornerShape(14.dp),
@@ -2263,7 +2846,11 @@ private fun CleanSettingsDialog(
                 ) {
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            text = if (state.rootStatus.rootGranted) "Phase 4 Vulkan 1.3 Compute · Root: ${state.rootStatus.suManager} ✓" else "Phase 4 Vulkan 1.3 Compute (Zero-Copy AHB)",
+                            text = if (state.rootStatus.rootGranted) {
+                                "Phase 5C · Vulkan 1.3 Q1/2 + Native rodin Probe · Root: ${state.rootStatus.suManager} ✓"
+                            } else {
+                                "Phase 5C · Vulkan 1.3 Q1/2 + Native rodin Probe"
+                            },
                             color = if (state.rootStatus.rootGranted) IosGreen else IosYellow,
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -2272,25 +2859,45 @@ private fun CleanSettingsDialog(
                             text = state.halSummary,
                             color = TextMain,
                             fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
+                            style = TabularNumStyle,
                         )
                         Text(
                             text = state.nativeVulkanSummary,
                             color = IosGreen,
                             fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
+                            style = TabularNumStyle,
                         )
                         Text(
                             text = state.vulkanEngineSummary,
                             color = if (state.vulkanEngineSummary.contains("READY")) IosGreen else IosYellow,
                             fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
+                            style = TabularNumStyle,
                         )
                         Text(
-                            text = "Pipeline: NDK AHB RAW16 + NEON IC-LK -> Vulkan 1.3 (50MP · Night · DNG · 3DLUT)",
-                            color = TextMuted,
+                            text = "Hist=${state.telemetry.histogramSource} · Thermal=${state.telemetry.thermalStatus} · Faces=${state.telemetry.detectedFaceCount} · Tripod=${if (state.telemetry.isTripodStable) "YES" else "NO"}",
+                            color = Color(0xFF9AC8FF),
                             fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
+                            style = TabularNumStyle,
+                        )
+                        Text(
+                            text = "ZSL=${state.telemetry.zslBufferedFrames}F · Night=${state.controls.nightModeSetting.badge} · HDR=${state.controls.hdrMode.badge} · UHDR=${if (state.controls.ultraHdrEnabled) "ON" else "OFF"}",
+                            color = Color(0xFFB5E3B8),
+                            fontSize = 10.sp,
+                            style = TabularNumStyle,
+                        )
+                        if (state.telemetry.vendorProbeLiveSummary.isNotBlank()) {
+                            Text(
+                                text = "Live Vendor Keys: ${state.telemetry.vendorProbeLiveSummary}",
+                                color = IosYellow.copy(alpha = 0.92f),
+                                fontSize = 9.5.sp,
+                                style = TabularNumStyle,
+                            )
+                        }
+                        Text(
+                            text = "Pipeline: 34-Slot AHB Ring + Big-Core NEON IC-LK -> Eff-Core IO & Vulkan 1.3 Q1/2 (v14.0.1 Still Baseline)",
+                            color = TextMuted,
+                            fontSize = 9.5.sp,
+                            style = TabularNumStyle,
                         )
                         if (state.rootStatus.lastActionLog.isNotBlank()) {
                             Text(state.rootStatus.lastActionLog, color = TextMuted, fontSize = 10.sp)
@@ -2319,7 +2926,7 @@ private fun CleanSettingsDialog(
                                 lens.maxRawSize?.let { "RAW ${it.width}×${it.height}" } ?: "${lens.maxJpegSize.width}×${lens.maxJpegSize.height}",
                                 color = TextMuted,
                                 fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace
+                                style = TabularNumStyle,
                             )
                         }
                     }
@@ -2330,24 +2937,39 @@ private fun CleanSettingsDialog(
 }
 
 @Composable
-private fun CleanHistogramWidget(bins: FloatArray, clip: Float, modifier: Modifier = Modifier) {
+private fun CleanHistogramWidget(
+    bins: FloatArray,
+    clip: Float,
+    sourceLabel: String = "PBO",
+    modifier: Modifier = Modifier,
+) {
     Surface(
         color = GlassPill,
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(0.6.dp, if (clip > 6f) IosRed else DividerLine),
-        modifier = modifier.width(96.dp)
+        modifier = modifier.width(102.dp)
     ) {
-        Canvas(modifier = Modifier.padding(5.dp).fillMaxWidth().height(26.dp)) {
-            val count = bins.size.coerceAtLeast(1)
-            val bw = size.width / count
-            for (i in 0 until count) {
-                val h = bins[i].coerceIn(0f, 1f) * size.height
-                drawRect(
-                    color = if (i >= count - 2 && clip > 4f) IosRed else IosYellow.copy(alpha = 0.85f),
-                    topLeft = Offset(i * bw, size.height - h),
-                    size = Size((bw - 1f).coerceAtLeast(1f), h)
-                )
+        Box(modifier = Modifier.fillMaxWidth().padding(5.dp).height(28.dp)) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val count = bins.size.coerceAtLeast(1)
+                val bw = size.width / count
+                for (i in 0 until count) {
+                    val h = bins[i].coerceIn(0f, 1f) * size.height
+                    drawRect(
+                        color = if (i >= count - 2 && clip > 4f) IosRed else IosYellow.copy(alpha = 0.85f),
+                        topLeft = Offset(i * bw, size.height - h),
+                        size = Size((bw - 1f).coerceAtLeast(1f), h)
+                    )
+                }
             }
+            Text(
+                text = sourceLabel,
+                color = if (sourceLabel == "ISP-HW") IosGreen else TextMuted.copy(alpha = 0.85f),
+                fontSize = 7.5.sp,
+                fontWeight = FontWeight.Bold,
+                style = TabularNumStyle,
+                modifier = Modifier.align(Alignment.TopEnd)
+            )
         }
     }
 }

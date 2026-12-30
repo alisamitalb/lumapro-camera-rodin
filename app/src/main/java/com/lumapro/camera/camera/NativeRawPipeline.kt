@@ -6,12 +6,12 @@ import com.lumapro.camera.model.CustomLutInfo
 import java.nio.ByteBuffer
 
 /**
- * Phase 4 JNI Bridge to `liblumapro_native.so` (C++20, arm64-v8a):
+ * Phase 5B JNI Bridge to `liblumapro_native.so` (C++20, arm64-v8a):
  * - Zero-copy `AImageReader_newWithUsage(..., AIMAGE_FORMAT_RAW16, ...)` backed by DMA-BUF `AHardwareBuffer`s
- * - Online ARMv9 NEON Green Laplacian sharpness eviction (keeps sharpest frames without BufferQueue stall)
- * - 4-thread ARMv9 NEON 4-Level Gaussian Pyramid + Inverse-Compositional Lucas-Kanade (<0.01 px) alignment
- * - Unified Vulkan 1.3 Compute still engine for Photo 50MP/12MP, Night Mode RAW, RAW+DNG, and 3D `.cube` LUTs
- * - Zero-heap streaming Q98 4:4:4 JPEG encoder writing directly to the MediaStore file descriptor
+ * - Rolling ZSL Pre-Buffer Ring (instant JPEG & RAW+DNG capture right before/at shutter press!)
+ * - 4-thread Bayer-phase-exact Multi-Frame Merged 16-bit Linear DNG & Pure Zero single-frame mode
+ * - Unified Vulkan 1.3 Q1/2 LowPrio Compute engine with Dual 3D `.cube` LUTs (Baked Preset + User LUT),
+ *   2D Photographic Styles, Optical Vignette/Halation/Grain, Long Exposure, and native ISO 21496-1 Ultra HDR Gain Map
  */
 object NativeRawPipeline {
 
@@ -49,7 +49,9 @@ object NativeRawPipeline {
         val refTimestampNs: Long,
         val hadHighlightBracket: Boolean,
         val dngRaw16Written: Boolean,
+        val mergedDngWritten: Boolean,
         val usedCustomLut: Boolean,
+        val wroteUltraHdr: Boolean,
         val keptFrames: Int,
         val zeroCopyAhbFrames: Int,
         val alignDurationMs: Double,
@@ -107,11 +109,16 @@ object NativeRawPipeline {
     fun setVulkanCustomLut3D(lut: CustomLutInfo?) {
         if (!isNativeLoaded) return
         try {
-            if (lut == null) {
-                nativeSetVulkanCustomLut3D(0, null)
-            } else {
-                nativeSetVulkanCustomLut3D(lut.size, lut.rgbBytes)
-            }
+            if (lut == null) nativeSetVulkanCustomLut3D(0, null)
+            else nativeSetVulkanCustomLut3D(lut.size, lut.rgbBytes)
+        } catch (_: Throwable) {}
+    }
+
+    fun setVulkanPresetLut3D(lut: CustomLutInfo?) {
+        if (!isNativeLoaded) return
+        try {
+            if (lut == null) nativeSetVulkanPresetLut3D(0, null)
+            else nativeSetVulkanPresetLut3D(lut.size, lut.rgbBytes)
         } catch (_: Throwable) {}
     }
 
@@ -147,6 +154,22 @@ object NativeRawPipeline {
         }
     }
 
+    fun setZslPreBuffer(handle: Long, enabled: Boolean, cfaPattern: Int, maxSlots: Int = 8) {
+        if (!isNativeLoaded || handle == 0L) return
+        try {
+            nativeSetZslPreBuffer(handle, enabled, cfaPattern, maxSlots)
+        } catch (_: Throwable) {}
+    }
+
+    fun getZslBufferedCount(handle: Long): Int {
+        if (!isNativeLoaded || handle == 0L) return 0
+        return try {
+            nativeGetZslBufferedCount(handle)
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
     fun startBurst(
         handle: Long,
         targetCount: Int,
@@ -158,6 +181,9 @@ object NativeRawPipeline {
         hdrPlusEnhanced: Boolean,
         fallbackIso: Int,
         fallbackExpNs: Long,
+        useZslPreBuffer: Boolean = false,
+        isLongExposure: Boolean = false,
+        isPureZero: Boolean = false,
     ): Boolean {
         if (!isNativeLoaded || handle == 0L) return false
         return try {
@@ -172,6 +198,9 @@ object NativeRawPipeline {
                 hdrPlusEnhanced,
                 fallbackIso,
                 fallbackExpNs,
+                useZslPreBuffer,
+                isLongExposure,
+                isPureZero,
             )
         } catch (_: Throwable) {
             false
@@ -207,8 +236,25 @@ object NativeRawPipeline {
         }
     }
 
-    fun finalizeAndDevelopVulkanToFd(
+    fun detachBurst(handle: Long): Long {
+        if (!isNativeLoaded || handle == 0L) return 0L
+        return try {
+            nativeDetachBurst(handle)
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+
+    fun discardDetachedBurst(handle: Long, burstId: Long) {
+        if (!isNativeLoaded || handle == 0L || burstId <= 0L) return
+        try {
+            nativeDiscardDetachedBurst(handle, burstId)
+        } catch (_: Throwable) {}
+    }
+
+    fun developDetachedBurstVulkanToFd(
         handle: Long,
+        burstId: Long,
         blackLevel4: FloatArray,
         awbGains: FloatArray,
         ccmColMajor: FloatArray,
@@ -222,14 +268,22 @@ object NativeRawPipeline {
         skinGuard: Boolean,
         applyCustomLut: Boolean,
         lutIntensity: Float,
+        applyPresetLut: Boolean,
         gradeFloats: FloatArray,
         outDngDirectBuf: ByteBuffer?,
+        mergedMultiFrameDng: Boolean,
+        ultraHdrEnabled: Boolean,
+        aperture: Float,
+        focalLengthMm: Float,
+        exifSoftware: String,
+        exifDateTime: String,
         outFd: Int,
     ): NativeVulkanResult? {
-        if (!isNativeLoaded || handle == 0L || outFd < 0) return null
+        if (!isNativeLoaded || handle == 0L || burstId <= 0L || outFd < 0) return null
         return try {
-            nativeFinalizeAndDevelopVulkanToFd(
+            nativeDevelopDetachedBurstVulkanToFd(
                 handle,
+                burstId,
                 blackLevel4,
                 awbGains,
                 ccmColMajor,
@@ -245,8 +299,15 @@ object NativeRawPipeline {
                 if (skinGuard) 1 else 0,
                 applyCustomLut,
                 lutIntensity,
+                applyPresetLut,
                 gradeFloats,
                 outDngDirectBuf,
+                mergedMultiFrameDng,
+                ultraHdrEnabled,
+                aperture,
+                focalLengthMm,
+                exifSoftware,
+                exifDateTime,
                 outFd,
             )
         } catch (t: Throwable) {
@@ -259,7 +320,9 @@ object NativeRawPipeline {
                 refTimestampNs = 0L,
                 hadHighlightBracket = false,
                 dngRaw16Written = false,
+                mergedDngWritten = false,
                 usedCustomLut = false,
+                wroteUltraHdr = false,
                 keptFrames = 0,
                 zeroCopyAhbFrames = 0,
                 alignDurationMs = 0.0,
@@ -295,6 +358,9 @@ object NativeRawPipeline {
     private external fun nativeSetVulkanCustomLut3D(size: Int, rgbBytes: ByteArray?)
 
     @JvmStatic
+    private external fun nativeSetVulkanPresetLut3D(size: Int, rgbBytes: ByteArray?)
+
+    @JvmStatic
     private external fun nativeCreateRawRing(
         width: Int,
         height: Int,
@@ -309,6 +375,12 @@ object NativeRawPipeline {
     private external fun nativeGetRingInfoSummary(handle: Long): String
 
     @JvmStatic
+    private external fun nativeSetZslPreBuffer(handle: Long, enabled: Boolean, cfaPattern: Int, maxSlots: Int)
+
+    @JvmStatic
+    private external fun nativeGetZslBufferedCount(handle: Long): Int
+
+    @JvmStatic
     private external fun nativeStartBurst(
         handle: Long,
         targetCount: Int,
@@ -320,6 +392,9 @@ object NativeRawPipeline {
         hdrPlusEnhanced: Boolean,
         fallbackIso: Int,
         fallbackExpNs: Long,
+        useZslPreBuffer: Boolean,
+        isLongExposure: Boolean,
+        isPureZero: Boolean,
     ): Boolean
 
     @JvmStatic
@@ -336,6 +411,43 @@ object NativeRawPipeline {
 
     @JvmStatic
     private external fun nativeGetBurstReceivedCount(handle: Long): Int
+
+    @JvmStatic
+    private external fun nativeDetachBurst(handle: Long): Long
+
+    @JvmStatic
+    private external fun nativeDiscardDetachedBurst(handle: Long, burstId: Long)
+
+    @JvmStatic
+    private external fun nativeDevelopDetachedBurstVulkanToFd(
+        handle: Long,
+        burstId: Long,
+        blackLevel4: FloatArray,
+        awbGains: FloatArray,
+        ccmColMajor: FloatArray,
+        lscCols: Int,
+        lscRows: Int,
+        lscRgba: FloatArray,
+        photoRawGain: Float,
+        sensorRotation: Int,
+        mirrorX: Boolean,
+        zoomRatio: Float,
+        upscaleFactor: Float,
+        presetId: Int,
+        skinGuard: Int,
+        applyCustomLut: Boolean,
+        lutIntensity: Float,
+        applyPresetLut: Boolean,
+        gradeFloats: FloatArray,
+        outDngDirectBuf: ByteBuffer?,
+        mergedMultiFrameDng: Boolean,
+        ultraHdrEnabled: Boolean,
+        aperture: Float,
+        focalLengthMm: Float,
+        exifSoftware: String,
+        exifDateTime: String,
+        outFd: Int,
+    ): NativeVulkanResult?
 
     @JvmStatic
     private external fun nativeFinalizeAndDevelopVulkanToFd(
@@ -355,8 +467,15 @@ object NativeRawPipeline {
         skinGuard: Int,
         applyCustomLut: Boolean,
         lutIntensity: Float,
+        applyPresetLut: Boolean,
         gradeFloats: FloatArray,
         outDngDirectBuf: ByteBuffer?,
+        mergedMultiFrameDng: Boolean,
+        ultraHdrEnabled: Boolean,
+        aperture: Float,
+        focalLengthMm: Float,
+        exifSoftware: String,
+        exifDateTime: String,
         outFd: Int,
     ): NativeVulkanResult?
 

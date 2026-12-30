@@ -9,22 +9,33 @@ layout(set = 0, binding = 1, rgba16f) uniform readonly  image2D uAccW;
 layout(set = 0, binding = 2) uniform sampler2D uRefLinear;
 layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D uGradedStrip;
 layout(set = 0, binding = 5) uniform sampler3D uLut3DTex;
+layout(set = 0, binding = 6) uniform sampler3D uPresetLutTex;
 
 layout(std140, set = 0, binding = 4) uniform ResolveUbo {
-    ivec4 dims;         // x=rawW, y=rawH, z=outW, w=outH
-    ivec4 stripInfo;    // x=renderY0, y=renderH, z=sensorRotation, w=mirrorX
-    vec4  cropAndGain;  // xy=cropScale, z=rawGain, w=blackFloor
-    vec4  ccmCol0;      // column 0 of 3x3 CCM (xyz)
-    vec4  ccmCol1;      // column 1 of 3x3 CCM (xyz)
-    vec4  ccmCol2;      // column 2 of 3x3 CCM (xyz)
-    ivec4 gradeFlags;   // x=presetId, y=skinGuard, z=applyCustomLut (0/1), w=lutSize (>=2)
-    vec4  gradeA;       // x=presetIntensity, y=tone, z=warmth, w=contrast
-    vec4  gradeB;       // x=saturation, y=vibrance, z=shadows, w=highlights
-    vec4  gradeC;       // x=grain, y=vignette, z=timeSeed, w=lutIntensity
+    ivec4 dims;          // x=rawW, y=rawH, z=outW, w=outH
+    ivec4 stripInfo;     // x=renderY0, y=renderH, z=sensorRotation, w=mirrorX
+    vec4  cropAndGain;   // xy=cropScale, z=rawGain, w=blackFloor
+    vec4  ccmCol0;       // column 0 of 3x3 CCM (xyz)
+    vec4  ccmCol1;       // column 1 of 3x3 CCM (xyz)
+    vec4  ccmCol2;       // column 2 of 3x3 CCM (xyz)
+    ivec4 gradeFlags;    // x=presetId, y=skinGuard, z=applyCustomLut (0/1), w=lutSize (>=2)
+    vec4  gradeA;        // x=presetIntensity, y=tone, z=warmth, w=contrast
+    vec4  gradeB;        // x=saturation, y=vibrance, z=shadows, w=highlights
+    vec4  gradeC;        // x=grain, y=vignette, z=timeSeed, w=lutIntensity
+    ivec4 presetLutInfo; // x=applyPresetLut (0/1), y=presetLutSize (>=2), z=pureZero (0/1), w=ultraHdr (0/1)
+    vec4  gradeD;        // x=styleTone (-1..+1), y=styleColor (-1..+1), z=halation (0..1), w=aspectRatio
 } ubo;
 
 float luma(vec3 c) {
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float safePow(float b, float e) {
+    return (b <= 1e-6) ? 0.0 : pow(b, e);
+}
+
+vec3 safePow3(vec3 b, vec3 e) {
+    return mix(vec3(0.0), pow(max(b, vec3(1e-6)), e), step(vec3(1e-6), b));
 }
 
 vec3 rgb2hsv(vec3 c) {
@@ -46,8 +57,8 @@ vec3 applySkinToneGuard(vec3 c) {
     vec3 hsv = rgb2hsv(clamp(c, 0.0, 1.0));
     float skinMask = (1.0 - smoothstep(0.04, 0.10, hsv.x)) * smoothstep(0.015, 0.035, hsv.x)
                    * smoothstep(0.18, 0.45, hsv.y) * smoothstep(0.22, 0.55, hsv.z);
-    hsv.x = fract(hsv.x + skinMask * 0.006);
-    hsv.y *= (1.0 - skinMask * 0.08);
+    hsv.x = fract(hsv.x + skinMask * 0.004);
+    hsv.y *= (1.0 - skinMask * 0.025);
     return clamp(hsv2rgb(hsv), 0.0, 1.0);
 }
 
@@ -72,7 +83,7 @@ vec3 applyPreset(vec3 c, int id) {
         return clamp(r, 0.0, 1.0);
     } else if (id == 3) {
         vec3 g = c * vec3(1.04, 1.02, 0.91);
-        g = pow(clamp(g, 0.0, 1.0), vec3(0.97));
+        g = safePow3(clamp(g, 0.0, 1.0), vec3(0.97));
         return clamp(g, 0.0, 1.0);
     } else if (id == 4) {
         vec3 k = c * vec3(0.94, 1.00, 1.07);
@@ -108,14 +119,14 @@ vec3 applyPreset(vec3 c, int id) {
     } else if (id == 10) {
         vec3 n = mix(vec3(y), c, 0.62);
         n *= vec3(0.92, 0.98, 1.06);
-        n = pow(clamp(n, 0.0, 1.0), vec3(1.14));
+        n = safePow3(clamp(n, 0.0, 1.0), vec3(1.14));
         n = (n - 0.5) * 1.22 + 0.48;
         return clamp(n, 0.0, 1.0);
     } else if (id == 11) {
         vec3 cy = c;
-        cy.r = pow(clamp(cy.r, 0.0, 1.0), 0.94) * 1.05;
+        cy.r = safePow(clamp(cy.r, 0.0, 1.0), 0.94) * 1.05;
         cy.g = cy.g * 0.95;
-        cy.b = pow(clamp(cy.b, 0.0, 1.0), 0.88) * 1.15;
+        cy.b = safePow(clamp(cy.b, 0.0, 1.0), 0.88) * 1.15;
         cy = (cy - 0.5) * 1.16 + 0.5;
         return clamp(cy, 0.0, 1.0);
     } else if (id == 15) {
@@ -145,7 +156,7 @@ vec3 applyPreset(vec3 c, int id) {
         float yZ = luma(zl);
         zl = zl * 0.96 + 0.018;
         zl = (zl - 0.48) * 1.11 + 0.48;
-        float shMask = pow(1.0 - clamp(yZ, 0.0, 1.0), 1.8);
+        float shMask = safePow(1.0 - clamp(yZ, 0.0, 1.0), 1.8);
         float hiMask = smoothstep(0.45, 0.92, yZ);
         zl += vec3(-0.012, 0.004, 0.022) * shMask;
         zl *= mix(vec3(1.0), vec3(1.025, 1.008, 0.965), hiMask);
@@ -164,7 +175,7 @@ vec3 applyPreset(vec3 c, int id) {
         // iPhone Pro: clean Smart-HDR shadow lift, honest warm-neutral skin, crisp skies & silky highlights
         vec3 ip = clamp(c, 0.0, 1.0);
         float yI = luma(ip);
-        ip += ip * (0.075 * pow(1.0 - yI, 2.3));
+        ip += ip * (0.075 * safePow(1.0 - clamp(yI, 0.0, 1.0), 2.3));
         float pk = max(ip.r, max(ip.g, ip.b));
         if (pk > 0.78) {
             float ex = pk - 0.78;
@@ -290,25 +301,38 @@ void main() {
     float yC = luma(lin);
     lin = max(vec3(yC) + (lin - vec3(yC)) * vec3(0.95, 0.95, 1.00) * 1.06, vec3(0.0));
 
+    // Save unclipped scene-referred HDR highlight radiance BEFORE filmic shoulder compression
+    // for ISO 21496-1 / Ultra HDR Gain Map computation (zero overhead — stored in RGBA16F .a channel!)
+    float unclippedHdrLuma = max(luma(lin), 0.0001);
+    float unclippedHdrPeak = max(lin.r, max(lin.g, lin.b));
+
     // XydriCamX V3.0 filmic highlight compression (lib_Highlight1_n=0.875, lib_Highlight2=0.5)
-    float peak = max(lin.r, max(lin.g, lin.b));
+    // Delay whiteRoll slightly so bright blue skies & sunlit foliage retain rich natural density!
+    float peak = unclippedHdrPeak;
     if (peak > 0.72) {
         float ex = peak - 0.72;
         float targetPeak = 0.72 + 0.28 * (ex / (ex + 0.50));
         lin *= (targetPeak / peak);
-        float whiteRoll = smoothstep(1.70, 3.60, peak);
-        lin = mix(lin, vec3(targetPeak), whiteRoll * 0.38);
+        float whiteRoll = smoothstep(1.95, 3.85, peak);
+        lin = mix(lin, vec3(targetPeak), whiteRoll * 0.28);
     }
     lin = clamp(lin, 0.0, 1.0);
 
     int presetId = ubo.gradeFlags.x;
     bool isDirectLog = (presetId == 12 || presetId == 13 || presetId == 14);
+    bool isPureZero  = (ubo.presetLutInfo.z == 1);
     vec3 c;
     if (isDirectLog) {
         vec3 logIn = lin * 1.15;
         vec3 lg = log2(logIn * 18.0 + 0.08) / log2(18.08);
         c = clamp(lg * 0.88 + 0.07, 0.04, 0.96);
         c = mix(vec3(luma(c)), c, 0.85);
+    } else if (isPureZero) {
+        // Halide Process-Zero inspired purist linear-to-sRGB (minimal single-frame, zero synthetic boost!)
+        float yLin = luma(lin);
+        float bf = clamp(ubo.cropAndGain.w * 0.65, 0.001, 0.006);
+        float toeScale = (yLin > bf) ? ((yLin - bf) / (yLin * (1.0 - bf))) : 0.0;
+        c = linearToSrgb(clamp(lin * clamp(toeScale, 0.0, 1.0), 0.0, 1.0));
     } else {
         float yLin = luma(lin);
         float bf = clamp(ubo.cropAndGain.w, 0.0018, 0.010);
@@ -319,8 +343,8 @@ void main() {
         // Exact XydriCamX V3.0 33-point Gamma Curve (crisp dark text + luminous midtones + smooth rolloff!)
         float yS = luma(srgb);
         float yGam = evalGamma33(yS);
-        // Blend exact XydriCamX 17-point Tone Curve (32% luma-preserving contrast matching lib_ContrastL2=0.45)
-        float yTone = mix(yGam, evalTone17(yGam), 0.32);
+        // Blend exact XydriCamX 17-point Tone Curve (37% luma-preserving contrast for rich LMC-style depth!)
+        float yTone = mix(yGam, evalTone17(yGam), 0.37);
         float lumaRatio = (yS > 0.0005) ? (yTone / yS) : 0.0;
         c = clamp(srgb * lumaRatio, 0.0, 1.0);
 
@@ -334,10 +358,49 @@ void main() {
 
     if (ubo.gradeFlags.y == 1 && !isDirectLog) c = applySkinToneGuard(c);
 
-    float y0 = luma(c);
-    if (abs(ubo.gradeB.z) > 0.005) c += c * (ubo.gradeB.z * 0.70 * pow(1.0 - y0, 2.2));
-    if (abs(ubo.gradeB.w) > 0.005) c += (ubo.gradeB.w * 0.35 * pow(y0, 2.2));
-    if (abs(ubo.gradeA.y) > 0.005) c = pow(clamp(c, 0.0, 1.0), vec3(pow(2.0, -ubo.gradeA.y * 0.50)));
+    // Phase 5B Authentic iOS Next-Gen Photographic Styles (2D Tone x Color with independent skin-tone protection!)
+    // Strictly zero-op when styleTone == 0 && styleColor == 0 so Natural v14.0.1 stays bit-identical.
+    float stTone = ubo.gradeD.x;
+    float stColor = ubo.gradeD.y;
+    if (!isDirectLog && (abs(stTone) > 0.005 || abs(stColor) > 0.005)) {
+        if (abs(stTone) > 0.005) {
+            float ySt = clamp(luma(c), 0.0, 1.0);
+            float shWeight = safePow(1.0 - ySt, 1.85);
+            float midWeight = 4.0 * ySt * (1.0 - ySt);
+            if (stTone < 0.0) {
+                // Moody deep filmic shadows + sculpted midtone contrast (Dramatic / Rich Contrast)
+                float d = -stTone;
+                float yTarget = clamp(ySt * (1.0 - 0.34 * d * shWeight), 0.0, 1.0);
+                yTarget = clamp((yTarget - 0.48) * (1.0 + 0.22 * d) + 0.48, 0.0, 1.0);
+                float sc = (ySt > 0.001) ? (yTarget / ySt) : 0.0;
+                c = clamp(c * sc, 0.0, 1.0);
+            } else {
+                // Luminous airy Bright / Cozy lift with protected highlight roll-off
+                float yTarget = clamp(ySt + stTone * (0.20 * shWeight * ySt + 0.12 * midWeight), 0.0, 1.0);
+                float sc = (ySt > 0.001) ? (yTarget / ySt) : 1.0;
+                c = clamp(c * sc, 0.0, 1.0);
+            }
+        }
+        if (abs(stColor) > 0.005) {
+            float yC2 = luma(c);
+            if (stColor <= -0.95) {
+                // Stark B&W channel-mixed monochrome
+                float bw = clamp(dot(c, vec3(0.38, 0.50, 0.12)), 0.0, 1.0);
+                c = vec3(bw);
+            } else {
+                vec3 hsvSt = rgb2hsv(clamp(c, 0.0, 1.0));
+                float skinProt = (1.0 - smoothstep(0.045, 0.115, hsvSt.x)) * smoothstep(0.015, 0.035, hsvSt.x)
+                               * smoothstep(0.14, 0.38, hsvSt.y) * smoothstep(0.18, 0.48, hsvSt.z);
+                float satDelta = stColor * mix(0.62, 0.18, skinProt);
+                c = clamp(mix(vec3(yC2), c, clamp(1.0 + satDelta, 0.0, 1.75)), 0.0, 1.0);
+            }
+        }
+    }
+
+    float y0 = clamp(luma(c), 0.0, 1.0);
+    if (abs(ubo.gradeB.z) > 0.005) c += c * (ubo.gradeB.z * 0.70 * safePow(1.0 - y0, 2.2));
+    if (abs(ubo.gradeB.w) > 0.005) c += (ubo.gradeB.w * 0.35 * safePow(y0, 2.2));
+    if (abs(ubo.gradeA.y) > 0.005) c = safePow3(clamp(c, 0.0, 1.0), vec3(pow(2.0, -ubo.gradeA.y * 0.50)));
     if (abs(ubo.gradeA.z) > 0.005) {
         c.r *= (1.0 + ubo.gradeA.z * 0.10);
         c.g *= (1.0 + ubo.gradeA.z * 0.05);
@@ -353,11 +416,20 @@ void main() {
     c = mix(vec3(y1), c, clamp(vibFactor * (1.0 + ubo.gradeB.x), 0.0, 2.0));
     c = clamp(c, 0.0, 1.0);
 
-    if (presetId > 0 && !isDirectLog && ubo.gradeA.x > 0.005) {
-        c = mix(c, applyPreset(c, presetId), ubo.gradeA.x);
+    // Phase 5B True Baked 33x33x33 Preset 3D LUT (Leica Auth/Vib/BW/HC, ZEL, iPhone, Sony, Portra, Fuji)
+    // Falls back cleanly to procedural applyPreset() for non-LUT presets (e.g. Teal&Orange, ARRI, iPhone Vibrant).
+    if (!isDirectLog && ubo.gradeA.x > 0.005) {
+        if (ubo.presetLutInfo.x == 1 && ubo.presetLutInfo.y >= 2) {
+            float pN = float(ubo.presetLutInfo.y);
+            vec3 pUv = (clamp(c, 0.0, 1.0) * (pN - 1.0) + 0.5) / pN;
+            vec3 pCol = texture(uPresetLutTex, pUv).rgb;
+            c = clamp(mix(c, pCol, clamp(ubo.gradeA.x, 0.0, 1.0)), 0.0, 1.0);
+        } else if (presetId > 0) {
+            c = mix(c, applyPreset(c, presetId), ubo.gradeA.x);
+        }
     }
 
-    // Phase 4: Native Vulkan hardware trilinear 3D .cube LUT (17/33/65-cube) with exact texel-center mapping
+    // Native Vulkan hardware trilinear user custom 3D .cube LUT (17/33/65-cube) with exact texel-center mapping
     if (ubo.gradeFlags.z == 1 && ubo.gradeFlags.w >= 2 && ubo.gradeC.w > 0.005) {
         float lutN = float(ubo.gradeFlags.w);
         vec3 lutUv = (clamp(c, 0.0, 1.0) * (lutN - 1.0) + 0.5) / lutN;
@@ -365,15 +437,37 @@ void main() {
         c = clamp(mix(c, lutColor, clamp(ubo.gradeC.w, 0.0, 1.0)), 0.0, 1.0);
     }
 
+    // Midtone-weighted organic silver-halide film grain (0 on Natural!)
     if (ubo.gradeC.x > 0.005) {
-        float noise = (hash12(screenUv * 720.0 + vec2(ubo.gradeC.z * 17.3, ubo.gradeC.z * 31.7)) - 0.5) * ubo.gradeC.x * 0.30;
-        c = clamp(c + vec3(noise), 0.0, 1.0);
-    }
-    if (ubo.gradeC.y > 0.005) {
-        float dist = distance(screenUv, vec2(0.5));
-        float vig = 1.0 - smoothstep(0.25, 0.85, dist * (1.0 + ubo.gradeC.y * 0.6));
-        c *= mix(1.0, vig, ubo.gradeC.y);
+        float yG = luma(c);
+        float midBell = 0.25 + 0.75 * clamp(4.0 * yG * (1.0 - yG), 0.0, 1.0);
+        vec2 gCoord = floor(screenUv * vec2(ubo.dims.zw) * 0.55);
+        float n1 = hash12(gCoord + vec2(ubo.gradeC.z * 17.3, ubo.gradeC.z * 31.7));
+        float n2 = hash12(gCoord * 1.7 + vec2(ubo.gradeC.z * 11.1, ubo.gradeC.z * 47.9));
+        float filmGrain = ((n1 + n2) * 0.5 - 0.5) * ubo.gradeC.x * 0.22 * midBell;
+        c = clamp(c + vec3(filmGrain), 0.0, 1.0);
     }
 
-    imageStore(uGradedStrip, localCoord, vec4(clamp(c, 0.0, 1.0), 1.0));
+    // Optical cos^4 Leica-style elliptical corner vignette (0 on Natural!)
+    if (ubo.gradeC.y > 0.005) {
+        float vigAmt = clamp(ubo.gradeC.y, 0.0, 1.0);
+        float ar = clamp(ubo.gradeD.w, 0.5, 2.2);
+        vec2 dv = (screenUv - vec2(0.5)) * vec2(ar >= 1.0 ? 1.0 : ar, ar >= 1.0 ? (1.0 / ar) : 1.0) * 2.0;
+        float r2 = dot(dv, dv);
+        // Smooth radial falloff that keeps the inner 55% frame clean & darkens corners authentically like Leica M optics
+        float opticalFalloff = pow(clamp(1.0 - r2 * (0.28 + 0.24 * vigAmt), 0.14, 1.0), 1.85 + 0.85 * vigAmt);
+        c *= mix(1.0, opticalFalloff, vigAmt);
+    }
+
+    // Compute ISO 21496-1 / Ultra HDR linear gainmap value into RGBA16F .a channel (0..1 = 0..2.5 EV HDR boost)
+    float gainNorm = 0.0;
+    if (ubo.presetLutInfo.w == 1 && !isDirectLog) {
+        vec3 sdrLin = safePow3(clamp(c, 0.0, 1.0), vec3(2.2));
+        float sdrLuma = max(luma(sdrLin), 0.0005);
+        float hdrRef = max(unclippedHdrLuma, unclippedHdrPeak * 0.72);
+        float gainRatio = max(1.0, (hdrRef + 0.015625) / (sdrLuma + 0.015625));
+        gainNorm = clamp(log2(gainRatio) / 2.5, 0.0, 1.0) * smoothstep(0.92, 1.38, hdrRef);
+    }
+
+    imageStore(uGradedStrip, localCoord, vec4(clamp(c, 0.0, 1.0), gainNorm));
 }

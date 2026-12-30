@@ -18,26 +18,68 @@ object CubeLutParser {
         val displayName = resolveFileName(context, uri)
         val inputStream = context.contentResolver.openInputStream(uri)
             ?: throw IllegalArgumentException("تعذر فتح ملف الـ LUT")
+        return inputStream.use { parseFromInputStream(it, displayName.removeSuffix(".cube")) }
+    }
 
+    fun parseFromAsset(context: Context, assetPath: String, fallbackName: String): CustomLutInfo {
+        return context.assets.open(assetPath).use { parseFromInputStream(it, fallbackName) }
+    }
+
+    fun parseFromInputStream(inputStream: java.io.InputStream, fallbackName: String): CustomLutInfo {
         var lutSize = 0
         var title: String? = null
         val domainMin = floatArrayOf(0f, 0f, 0f)
         val domainMax = floatArrayOf(1f, 1f, 1f)
-        val values = ArrayList<Float>(33 * 33 * 33 * 3)
+        var values = FloatArray(33 * 33 * 33 * 3)
+        var count = 0
 
-        BufferedReader(InputStreamReader(inputStream)).use { reader ->
+        BufferedReader(InputStreamReader(inputStream), 32768).use { reader ->
             var line: String?
             while (reader.readLine().also { line = it } != null) {
-                val trimmed = line!!.trim()
-                if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+                val raw = line!!
+                var start = 0
+                val len = raw.length
+                while (start < len && raw[start] <= ' ') start++
+                if (start >= len || raw[start] == '#') continue
+                val firstCh = raw[start]
 
+                if (firstCh in '0'..'9' || firstCh == '-' || firstCh == '.') {
+                    // Fast zero-regex numeric triple parse (10x faster for 33^3 built-in .cube assets!)
+                    var p = start
+                    var parsed = 0
+                    val tri = FloatArray(3)
+                    while (p < len && parsed < 3) {
+                        while (p < len && raw[p] <= ' ') p++
+                        val tokStart = p
+                        while (p < len && raw[p] > ' ') p++
+                        if (p > tokStart) {
+                            val v = raw.substring(tokStart, p).toFloatOrNull() ?: break
+                            tri[parsed++] = v
+                        }
+                    }
+                    if (parsed == 3) {
+                        if (count + 3 > values.size) {
+                            values = values.copyOf(values.size * 2)
+                        }
+                        values[count++] = tri[0]
+                        values[count++] = tri[1]
+                        values[count++] = tri[2]
+                    }
+                    continue
+                }
+
+                val trimmed = raw.substring(start).trim()
                 val upper = trimmed.uppercase(Locale.US)
                 when {
                     upper.startsWith("TITLE") -> {
                         title = trimmed.substringAfter(" ").trim().trim('"')
                     }
                     upper.startsWith("LUT_3D_SIZE") -> {
-                        lutSize = trimmed.split(Regex("\\s+")).getOrNull(1)?.toIntOrNull() ?: 0
+                        lutSize = trimmed.substringAfter(" ").trim().split(' ').firstOrNull()?.toIntOrNull() ?: 0
+                        if (lutSize in 2..65) {
+                            val cap = lutSize * lutSize * lutSize * 3
+                            if (values.size < cap) values = values.copyOf(cap)
+                        }
                     }
                     upper.startsWith("LUT_1D_SIZE") -> {
                         throw IllegalArgumentException("هذا ملف 1D LUT — يرجى اختيار ملف 3D .cube LUT")
@@ -58,19 +100,6 @@ object CubeLutParser {
                             domainMax[2] = parts[3].toFloatOrNull() ?: 1f
                         }
                     }
-                    else -> {
-                        val parts = trimmed.split(Regex("\\s+"))
-                        if (parts.size >= 3) {
-                            val r = parts[0].toFloatOrNull()
-                            val g = parts[1].toFloatOrNull()
-                            val b = parts[2].toFloatOrNull()
-                            if (r != null && g != null && b != null) {
-                                values.add(r)
-                                values.add(g)
-                                values.add(b)
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -79,8 +108,8 @@ object CubeLutParser {
             throw IllegalArgumentException("حجم الـ LUT غير مدعوم ($lutSize). المدعوم: 17 أو 33 أو 65.")
         }
         val expectedEntries = lutSize * lutSize * lutSize * 3
-        if (values.size < expectedEntries) {
-            throw IllegalArgumentException("ملف .cube ناقص (الموجود ${values.size / 3} نقطة من أصل ${lutSize * lutSize * lutSize})")
+        if (count < expectedEntries) {
+            throw IllegalArgumentException("ملف .cube ناقص (الموجود ${count / 3} نقطة من أصل ${lutSize * lutSize * lutSize})")
         }
 
         val scaleR = (domainMax[0] - domainMin[0]).takeIf { it > 0.0001f } ?: 1f
@@ -100,7 +129,7 @@ object CubeLutParser {
         }
 
         return CustomLutInfo(
-            name = title?.takeIf { it.isNotBlank() } ?: displayName.removeSuffix(".cube"),
+            name = title?.takeIf { it.isNotBlank() } ?: fallbackName,
             size = lutSize,
             rgbBytes = bytes,
         )

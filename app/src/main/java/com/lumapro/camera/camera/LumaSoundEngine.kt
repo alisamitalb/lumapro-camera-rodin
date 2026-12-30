@@ -2,6 +2,7 @@ package com.lumapro.camera.camera
 
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.SoundPool
 import android.os.Build
 import android.os.VibrationEffect
@@ -20,6 +21,7 @@ import kotlin.random.Random
  * Zero-Latency Synthesized Tactile Camera Sound & Haptic Engine (iOS 18 Pro inspired):
  * - Synthesizes crisp 44.1kHz 16-bit PCM WAV transients directly into cacheDir on startup (<5ms)
  * - Plays via SoundPool (USAGE_ASSISTANCE_SONIFICATION) with zero audio-focus interruption
+ * - Respects ro.camera.sound.forced=0 and system Silent / Vibrate ringer modes
  * - Automatically stays silent during active video recording so clicks never bleed into the mic!
  */
 class LumaSoundEngine(private val context: Context) {
@@ -29,6 +31,18 @@ class LumaSoundEngine(private val context: Context) {
 
     @Volatile
     var isVideoRecording: Boolean = false
+
+    private val audioManager: AudioManager? = try {
+        context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun isAudioAllowed(): Boolean {
+        if (!enabled) return false
+        val mode = audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+        return mode == AudioManager.RINGER_MODE_NORMAL
+    }
 
     private val soundPool: SoundPool = SoundPool.Builder()
         .setMaxStreams(6)
@@ -79,25 +93,30 @@ class LumaSoundEngine(private val context: Context) {
 
     fun playShutter() {
         hapticClick(heavy = true)
-        if (!enabled || isVideoRecording || sndShutter == 0) return
+        if (!isAudioAllowed() || isVideoRecording || sndShutter == 0) return
         soundPool.play(sndShutter, 0.92f, 0.92f, 2, 0, 1.0f)
+    }
+
+    /** Crisp Stage-2 light haptic tick when RAW collection finishes and moves to background Processing… */
+    fun playCaptureDoneHaptic() {
+        hapticTick()
     }
 
     fun playVideoStart() {
         hapticClick(heavy = true)
-        if (!enabled || sndRecStart == 0) return
+        if (!isAudioAllowed() || sndRecStart == 0) return
         soundPool.play(sndRecStart, 0.72f, 0.72f, 2, 0, 1.0f)
     }
 
     fun playVideoStop() {
         hapticClick(heavy = false)
-        if (!enabled || sndRecStop == 0) return
+        if (!isAudioAllowed() || sndRecStop == 0) return
         soundPool.play(sndRecStop, 0.72f, 0.72f, 2, 0, 1.0f)
     }
 
     fun playLensSwitch() {
         hapticClick(heavy = false)
-        if (!enabled || isVideoRecording || sndLensSwitch == 0) return
+        if (!isAudioAllowed() || isVideoRecording || sndLensSwitch == 0) return
         soundPool.play(sndLensSwitch, 0.65f, 0.65f, 1, 0, 1.0f)
     }
 
@@ -106,7 +125,7 @@ class LumaSoundEngine(private val context: Context) {
         if (now - lastZoomTickMs < 42L) return
         lastZoomTickMs = now
         hapticTick()
-        if (!enabled || isVideoRecording || sndZoomTick == 0) return
+        if (!isAudioAllowed() || isVideoRecording || sndZoomTick == 0) return
         val rate = (0.92f + (zoomRatio.coerceIn(0.6f, 8f) - 0.6f) * 0.045f).coerceIn(0.88f, 1.32f)
         soundPool.play(sndZoomTick, 0.34f, 0.34f, 0, 0, rate)
     }
@@ -120,7 +139,7 @@ class LumaSoundEngine(private val context: Context) {
         if (now - lastFocusTickMs < 46L) return
         lastFocusTickMs = now
         hapticTick()
-        if (!enabled || isVideoRecording || sndFocusDepth == 0) return
+        if (!isAudioAllowed() || isVideoRecording || sndFocusDepth == 0) return
         // normalizedDistance: 0f = infinity (crisp/bright), 1f = close macro (warm/deep)
         val rate = (1.35f - normalizedDistance.coerceIn(0f, 1f) * 0.58f).coerceIn(0.75f, 1.40f)
         soundPool.play(sndFocusDepth, 0.45f, 0.45f, 0, 0, rate)
@@ -128,14 +147,27 @@ class LumaSoundEngine(private val context: Context) {
 
     fun playFocusLock() {
         hapticTick()
-        if (!enabled || isVideoRecording || sndFocusLock == 0) return
+        if (!isAudioAllowed() || isVideoRecording || sndFocusLock == 0) return
         soundPool.play(sndFocusLock, 0.42f, 0.42f, 1, 0, 1.0f)
     }
 
     fun playUiTap() {
         hapticTick()
-        if (!enabled || isVideoRecording || sndUiTap == 0) return
+        if (!isAudioAllowed() || isVideoRecording || sndUiTap == 0) return
         soundPool.play(sndUiTap, 0.36f, 0.36f, 0, 0, 1.0f)
+    }
+
+    /** Silent precision haptic snap when horizon leveler locks onto 0.0° */
+    fun playLevelSnap() {
+        hapticTick()
+    }
+
+    /** Precision rotary dial tactile tick (throttled to avoid buzz) */
+    fun playDialDetent() {
+        val now = System.currentTimeMillis()
+        if (now - lastZoomTickMs < 36L) return
+        lastZoomTickMs = now
+        hapticTick()
     }
 
     fun release() {

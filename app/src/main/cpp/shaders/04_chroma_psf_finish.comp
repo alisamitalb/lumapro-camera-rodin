@@ -12,7 +12,8 @@ layout(std430, set = 0, binding = 1) writeonly buffer OutPixels {
 layout(push_constant) uniform FinishPush {
     ivec4 stripDims; // x=outW, y=renderH, z=padTop, w=yOutH
     vec4  paramsA;   // x=scaleFactor, y=chromaStrength, z=lumaDenoise, w=sabreSharp
-    vec4  paramsB;   // x=noiseFloor, y=hdrPlusStrength, z=isNightMode (0.0 or 1.0), w=0
+    vec4  paramsB;   // x=noiseFloor, y=hdrPlusStrength, z=isNightMode (0.0 or 1.0), w=halation
+    vec4  paramsC;   // x=skinSmoothFallback (0..1, 0 by default -> skipped!), yzw=0
 } pc;
 
 vec3 rgb2ycbcr(vec3 rgb) {
@@ -232,8 +233,8 @@ void main() {
         float nightMode = clamp(pc.paramsB.z, 0.0, 1.0);
         float shadowMask = smoothstep(mix(0.02, 0.026, nightMode), mix(0.08, 0.095, nightMode), baseY)
                          * (1.0 - smoothstep(mix(0.24, 0.34, nightMode), mix(0.54, 0.64, nightMode), baseY));
-        float liftExp = mix(0.92, 0.83, nightMode);
-        float liftAmt = mix(0.34, 0.52, nightMode);
+        float liftExp = mix(0.93, 0.83, nightMode);
+        float liftAmt = mix(0.24, 0.52, nightMode);
         float liftedBase = mix(baseY, pow(max(baseY, 0.0001), liftExp), shadowMask * liftAmt);
         if (liftedBase > 0.78) {
             float exH = liftedBase - 0.78;
@@ -296,11 +297,88 @@ void main() {
         finalY = clamp(finalY + safeBoost, max(0.0, nbMinOpt - haloNeg), min(1.0, nbMaxOpt + haloPos));
     }
 
+    // 3b. Lateral Chromatic Aberration (Purple/Magenta & Green Edge Fringe) Defringer:
+    // Activates strictly on high-contrast luminance edges (edgeMag > 0.055) where purple/green optical
+    // fringes appear (zero desaturation on flat colored objects!).
+    float defringeStr = clamp(pc.paramsC.y, 0.0, 1.0);
+    if (defringeStr > 0.01 && edgeMag > 0.055) {
+        float edgeGate = smoothstep(0.055, 0.22, edgeMag) * smoothstep(0.10, 0.34, localContrast);
+        // Purple/magenta fringe sits at (+Cb, +Cr); axial green fringe sits at (-Cb, -Cr)
+        float purpleScore = smoothstep(0.018, 0.075, min(cleanChroma.x, cleanChroma.y));
+        float greenFringe = smoothstep(0.025, 0.090, min(-cleanChroma.x, -cleanChroma.y));
+        float fringeMask = clamp((purpleScore + greenFringe * 0.70) * edgeGate * defringeStr, 0.0, 0.88);
+        if (fringeMask > 0.01) {
+            // Pull fringe chroma smoothly toward the lower-saturation median neighborhood (or neutral on severe halos)
+            vec2 targetC = (length(medChroma) < length(cleanChroma) * 0.75) ? medChroma : (cleanChroma * 0.22);
+            cleanChroma = mix(cleanChroma, targetC, fringeMask);
+        }
+    }
+
     float chromaScale = clamp(finalY / max(cY, 0.03), 0.78, 1.24);
     vec3 outRgb = ycbcr2rgb(vec3(finalY, cleanChroma * chromaScale));
 
+    // Phase 5B Optional Optical Highlight Halation / Bloom (strictly skipped on Natural when halation == 0!)
+    float halationStr = clamp(pc.paramsB.w, 0.0, 1.0);
+    if (halationStr > 0.005) {
+        vec2 hR1 = nativeStep * 3.2;
+        vec2 hR2 = nativeStep * 6.8;
+        vec3 hSum = vec3(0.0);
+        vec2 hOffs[8] = vec2[8](
+            vec2( hR1.x, 0.0), vec2(-hR1.x, 0.0), vec2(0.0,  hR1.y), vec2(0.0, -hR1.y),
+            vec2( hR2.x,  hR2.y), vec2(-hR2.x,  hR2.y), vec2( hR2.x, -hR2.y), vec2(-hR2.x, -hR2.y)
+        );
+        for (int i = 0; i < 8; ++i) {
+            vec3 sCol = sampleSrc(uv + hOffs[i], maxValidV);
+            float pk = max(sCol.r, max(sCol.g, sCol.b));
+            float glow = smoothstep(0.76, 1.0, pk);
+            hSum += sCol * glow * ((i < 4) ? 0.16 : 0.09);
+        }
+        // Subtle warm optical film halation tint (red/amber emulsion scatter + soft white highlight veil)
+        vec3 bloom = clamp(hSum * vec3(1.18, 0.76, 0.54) * (halationStr * 0.52), 0.0, 0.45);
+        outRgb = clamp(vec3(1.0) - (vec3(1.0) - outRgb) * (vec3(1.0) - bloom), 0.0, 1.0);
+    }
+
+    // Phase 5C Optional Edge-Preserving Skin-Hue Bilateral Smoothing Fallback (STRICTLY 0.0 by default!)
+    // Activates ONLY when user sets Skin Smooth > 0% AND vendor beauty is ignored by ROM or RAW16 path is active.
+    // Protects eyes, eyelashes, eyebrows, hair & text via tight Cb/Cr skin ellipse + strong luminance edge stop!
+    float skinSmooth = clamp(pc.paramsC.x, 0.0, 1.0);
+    if (skinSmooth > 0.005) {
+        vec3 skYcc = rgb2ycbcr(outRgb);
+        // Classic YCbCr human skin locus (Cb in [-0.20, -0.02], Cr in [0.04, 0.24], mid-bright luma)
+        float cbGate = smoothstep(-0.22, -0.14, skYcc.y) * (1.0 - smoothstep(-0.04, 0.01, skYcc.y));
+        float crGate = smoothstep(0.03, 0.08, skYcc.z) * (1.0 - smoothstep(0.20, 0.26, skYcc.z));
+        float yGate  = smoothstep(0.14, 0.26, skYcc.x) * (1.0 - smoothstep(0.88, 0.96, skYcc.x));
+        // Protect sharp features (eyes, lashes, eyebrows, lips, hair strands) with strong edge guard
+        float featureGuard = 1.0 - smoothstep(0.022, 0.075, edgeMag);
+        float skinMask = cbGate * crGate * yGate * featureGuard;
+        if (skinMask > 0.01) {
+            vec2 skStep = nativeStep * mix(1.4, 2.8, skinSmooth);
+            float inv2sSk = 1.0 / (2.0 * 0.045 * 0.045);
+            vec3 skSum = outRgb;
+            float skW = 1.0;
+            vec2 skOffs[8] = vec2[8](
+                vec2( skStep.x, 0.0), vec2(-skStep.x, 0.0), vec2(0.0,  skStep.y), vec2(0.0, -skStep.y),
+                vec2( skStep.x * 0.72,  skStep.y * 0.72), vec2(-skStep.x * 0.72,  skStep.y * 0.72),
+                vec2( skStep.x * 0.72, -skStep.y * 0.72), vec2(-skStep.x * 0.72, -skStep.y * 0.72)
+            );
+            for (int i = 0; i < 8; ++i) {
+                vec3 nb = sampleSrc(uv + skOffs[i], maxValidV);
+                float dY = rgb2ycbcr(nb).x - skYcc.x;
+                float w = exp(-(dY * dY) * inv2sSk) * ((i < 4) ? 1.0 : 0.70);
+                skSum += nb * w;
+                skW += w;
+            }
+            // Frequency separation: keep 30% micro-pore texture so skin NEVER looks waxy/plastic!
+            vec3 smoothSkin = skSum / skW;
+            outRgb = mix(outRgb, smoothSkin, skinMask * skinSmooth * 0.68);
+        }
+    }
+
+    // Read Stage 2B linear FP16 Ultra HDR log2 gainmap stored in uGradedTex.a (0..1 -> 0..255 byte in alpha channel)
+    float gainNorm = clamp(texture(uGradedTex, vec2(clamp(uv.x, 0.0, 1.0), clamp(uv.y, 0.0, maxValidV))).a, 0.0, 1.0);
+    uint gm8 = uint(clamp(gainNorm * 255.0 + 0.5, 0.0, 255.0));
     uint r8 = uint(clamp(outRgb.r * 255.0 + 0.5, 0.0, 255.0));
     uint g8 = uint(clamp(outRgb.g * 255.0 + 0.5, 0.0, 255.0));
     uint b8 = uint(clamp(outRgb.b * 255.0 + 0.5, 0.0, 255.0));
-    outBuf.rgba[uint(outRow) * uint(pc.stripDims.x) + uint(ox)] = (255u << 24) | (b8 << 16) | (g8 << 8) | r8;
+    outBuf.rgba[uint(outRow) * uint(pc.stripDims.x) + uint(ox)] = (gm8 << 24) | (b8 << 16) | (g8 << 8) | r8;
 }

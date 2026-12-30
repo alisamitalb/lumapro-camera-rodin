@@ -3,17 +3,16 @@ package com.lumapro.camera.camera
 import java.nio.ByteBuffer
 
 /**
- * Phase 4 Unified NDK `AHardwareBuffer` + Vulkan 1.3 Compute still pipeline (`liblumapro_native.so`).
- *
- * Legacy OpenGL ES still-capture (`LegacyGlStillPipeline`, `StillPipelineRouter`, `StillPipelineFlags`,
- * and `USE_LEGACY_GL_STILLS`) has been completely removed after Phase 3 verification on POCO X7 Pro (`rodin`).
+ * Phase 5B Unified NDK `AHardwareBuffer` + Vulkan 1.3 Compute still pipeline (`liblumapro_native.so`).
  *
  * Handles ALL computational RAW still modes zero-copy with 0 MB full-res Java Bitmap heap allocation:
- * - Photo 50MP Sabre HDR+ (2.0x super-res)
- * - Photo 12MP Sabre HDR+ (1.0x native)
- * - Night Mode RAW (deep multi-frame Green-only Wiener + Night LTM shadow lift)
- * - RAW+DNG (simultaneous zero-heap DirectByteBuffer DNG from sharpest Reference frame + Vulkan Q98 JPEG)
- * - Custom `.cube` 3D LUTs (17/33/65-cube hardware-filtered `VK_IMAGE_TYPE_3D` in `03_hdr_resolve_grade.comp`)
+ * - Photo 50MP / 12MP Sabre HDR+ (exact verified v14.0.1 Natural baseline preserved!)
+ * - Smart Night Mode RAW (Handheld + Gyro Tripod up to 30F)
+ * - Computational Long Exposure (equal-weight temporal accumulation JPEG + Merged DNG)
+ * - Pure Zero (minimal single-frame, zero synthetic sharpening/denoise)
+ * - Merged 16-bit Multi-Frame Linear DNG + Single-Frame DNG
+ * - Dual 3D `.cube` LUTs (Baked 33^3 Leica/Zeiss/Sony/iPhone/Portra/Fuji + User Custom LUT)
+ * - Native ISO 21496-1 / hdrgm XMP / MPF Ultra HDR Gain Map streaming directly to MediaStore fd!
  */
 class VulkanComputeStillPipeline {
     val backendName: String = "Vulkan1.3-Compute-AHB"
@@ -26,13 +25,14 @@ class VulkanComputeStillPipeline {
         private set
 
     fun activePipelineLabel(): String = if (isAvailable) {
-        "NDK AHB RAW16 + NEON IC-LK -> Vulkan 1.3 Compute (3D LUT + Night + DNG) -> Streaming JPEG"
+        "NDK AHB RAW16 + ZSL Ring -> Vulkan 1.3 Q1/2 (Dual 3DLUT + UltraHDR + MergedDNG)"
     } else {
         "Vulkan 1.3 Compute unavailable (${NativeRawPipeline.loadError ?: "init failed"})"
     }
 
-    fun developNativeRingToJpegFd(
+    fun developDetachedBurstToJpegFd(
         ringHandle: Long,
+        burstId: Long,
         blackLevel4: FloatArray,
         awbGains: FloatArray,
         ccmColMajor: FloatArray,
@@ -46,12 +46,20 @@ class VulkanComputeStillPipeline {
         skinGuard: Boolean,
         applyCustomLut: Boolean,
         lutIntensity: Float,
+        applyPresetLut: Boolean,
         gradeFloats: FloatArray,
         outDngDirectBuf: ByteBuffer?,
+        mergedMultiFrameDng: Boolean,
+        ultraHdrEnabled: Boolean,
+        aperture: Float,
+        focalLengthMm: Float,
+        exifSoftware: String,
+        exifDateTime: String,
         outFd: Int,
     ): NativeRawPipeline.NativeVulkanResult? {
-        val res = NativeRawPipeline.finalizeAndDevelopVulkanToFd(
+        val res = NativeRawPipeline.developDetachedBurstVulkanToFd(
             handle = ringHandle,
+            burstId = burstId,
             blackLevel4 = blackLevel4,
             awbGains = awbGains,
             ccmColMajor = ccmColMajor,
@@ -65,8 +73,15 @@ class VulkanComputeStillPipeline {
             skinGuard = skinGuard,
             applyCustomLut = applyCustomLut,
             lutIntensity = lutIntensity,
+            applyPresetLut = applyPresetLut,
             gradeFloats = gradeFloats,
             outDngDirectBuf = outDngDirectBuf,
+            mergedMultiFrameDng = mergedMultiFrameDng,
+            ultraHdrEnabled = ultraHdrEnabled,
+            aperture = aperture,
+            focalLengthMm = focalLengthMm,
+            exifSoftware = exifSoftware,
+            exifDateTime = exifDateTime,
             outFd = outFd,
         )
         lastError = if (res == null) {

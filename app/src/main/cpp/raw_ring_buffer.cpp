@@ -202,7 +202,9 @@ std::shared_ptr<NativeRawRing> NativeRawRing::create(
          "CPU_READ_OFTEN", 26},
     };
     const int slotCandidates[] = {
-        std::clamp(desiredMaxImages, 10, 24),
+        std::clamp(desiredMaxImages, 10, 34),
+        28,
+        24,
         18,
         14,
         10,
@@ -268,6 +270,7 @@ NativeRawRing::~NativeRawRing() {
     {
         std::lock_guard<std::mutex> lock(mtx_);
         activeSlots_.clear();
+        zslSlots_.clear();
     }
     if (reader_ != nullptr) {
         AImageReader_delete(reader_);
@@ -282,13 +285,17 @@ void NativeRawRing::shutdown() {
         if (shutdownRequested_) return;
         shutdownRequested_ = true;
         burstActive_ = false;
+        zslPreBufferEnabled_ = false;
         onFrameCb_ = nullptr;
         if (reader_ != nullptr) {
             AImageReader_ImageListener empty {};
             AImageReader_setImageListener(reader_, &empty);
         }
         activeSlots_.clear();
+        zslSlots_.clear();
         pendingMetaByTs_.clear();
+        detachedBursts_.clear();
+        inFlightHeldSlots_.store(0, std::memory_order_relaxed);
     }
     // Wait for any in-flight onFrameCb_ invocation to complete before returning
     std::lock_guard<std::mutex> cbLock(callbackMtx_);
@@ -296,6 +303,21 @@ void NativeRawRing::shutdown() {
 
 RawRingInfo NativeRawRing::info() const {
     return info_;
+}
+
+void NativeRawRing::setZslPreBuffer(bool enabled, int cfaPattern, int maxSlots) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    zslPreBufferEnabled_ = enabled;
+    zslCfaPattern_ = cfaPattern;
+    zslMaxSlots_ = std::clamp(maxSlots, 2, std::max(2, info_.maxPinnedSlots / 2));
+    if (!enabled) {
+        zslSlots_.clear();
+    }
+}
+
+int NativeRawRing::getZslBufferedCount() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return static_cast<int>(zslSlots_.size());
 }
 
 bool NativeRawRing::startBurst(
@@ -307,18 +329,22 @@ bool NativeRawRing::startBurst(
     float whiteLevel,
     bool hdrPlusEnhanced,
     int fallbackIso,
-    int64_t fallbackExpNs) {
+    int64_t fallbackExpNs,
+    bool useZslPreBuffer,
+    bool isLongExposure,
+    bool isPureZero) {
     std::lock_guard<std::mutex> lock(mtx_);
     if (shutdownRequested_ || !reader_) return false;
     if (burstActive_) return false;
 
     activeSlots_.clear();
-    pendingMetaByTs_.clear();
 
     burstActive_ = true;
     targetCount_ = std::max(1, targetCount);
-    usesShasta_ = usesShasta;
+    usesShasta_ = usesShasta && !isLongExposure && !isPureZero;
     isNightMode_ = isNightMode;
+    isLongExposure_ = isLongExposure;
+    isPureZero_ = isPureZero;
     cfaPattern_ = cfaPattern;
     blackLevel_ = blackLevel;
     whiteLevel_ = whiteLevel;
@@ -328,6 +354,34 @@ bool NativeRawRing::startBurst(
     totalReceivedCount_ = 0;
     evictedCount_ = 0;
     activeSlots_.reserve(static_cast<size_t>(info_.maxPinnedSlots));
+
+    // Phase 5B True Zero Shutter Lag (ZSL): immediately promote pre-buffered RAW16 frames
+    // captured right BEFORE/AT shutter press straight into activeSlots_ (for JPEG & RAW+DNG!)
+    if (useZslPreBuffer && !zslSlots_.empty() && !isLongExposure) {
+        const int64_t newestTs = zslSlots_.back().timestampNs;
+        const int takeMax = std::min(targetCount_, std::max(1, info_.maxPinnedSlots - inFlightHeldSlots_.load(std::memory_order_relaxed)));
+        // Walk from newest backward so we grab the exact shutter-moment frame + immediate predecessors
+        std::vector<RawRingSlot> promoted;
+        promoted.reserve(static_cast<size_t>(takeMax));
+        for (int i = static_cast<int>(zslSlots_.size()) - 1; i >= 0; --i) {
+            auto& zs = zslSlots_[i];
+            if (static_cast<int>(promoted.size()) < takeMax && (newestTs - zs.timestampNs) < 1'200'000'000LL) {
+                if (zs.iso <= 0) zs.iso = fallbackIso_;
+                if (zs.exposureNs <= 0) zs.exposureNs = fallbackExpNs_;
+                promoted.push_back(std::move(zs));
+            } else {
+                zs.releaseImage();
+            }
+        }
+        zslSlots_.clear();
+        for (auto& p : promoted) {
+            activeSlots_.push_back(std::move(p));
+        }
+        totalReceivedCount_ = static_cast<int>(activeSlots_.size());
+    } else {
+        zslSlots_.clear();
+        pendingMetaByTs_.clear();
+    }
     return true;
 }
 
@@ -346,7 +400,7 @@ void NativeRawRing::attachCaptureResult(
     int64_t exposureNs,
     bool forceShastaDark) {
     std::lock_guard<std::mutex> lock(mtx_);
-    if (!burstActive_) return;
+    if (!burstActive_ && !zslPreBufferEnabled_) return;
 
     BurstFrameMeta meta;
     meta.iso = std::max(50, iso);
@@ -361,6 +415,17 @@ void NativeRawRing::attachCaptureResult(
             slot.metaAttached = true;
             return;
         }
+    }
+    for (auto& slot : zslSlots_) {
+        if (slot.timestampNs == timestampNs) {
+            slot.iso = meta.iso;
+            slot.exposureNs = meta.exposureNs;
+            slot.metaAttached = true;
+            return;
+        }
+    }
+    if (pendingMetaByTs_.size() > 48) {
+        pendingMetaByTs_.clear();
     }
     pendingMetaByTs_[timestampNs] = meta;
 }
@@ -395,20 +460,22 @@ void NativeRawRing::onImageAvailable(AImageReader* reader) {
             break;
         }
 
-        // Fast check if burst is active
+        // Fast check if burst OR rolling ZSL pre-buffer is active
         bool active = false;
+        bool zslActive = false;
         int cfa = 3;
         bool usesShasta = false;
         int targetCount = 0;
         {
             std::lock_guard<std::mutex> lock(mtx_);
             active = burstActive_ && !shutdownRequested_;
-            cfa = cfaPattern_;
+            zslActive = !active && zslPreBufferEnabled_ && !shutdownRequested_;
+            cfa = active ? cfaPattern_ : zslCfaPattern_;
             usesShasta = usesShasta_;
             targetCount = targetCount_;
         }
 
-        if (!active) {
+        if (!active && !zslActive) {
             if (fenceFd >= 0) close(fenceFd);
             AImage_delete(img);
             continue;
@@ -436,12 +503,35 @@ void NativeRawRing::onImageAvailable(AImageReader* reader) {
         }
 
         // Measure ARMv9 NEON Green Laplacian sharpness (~0.15ms) while DMA-BUF is warm in cache,
-        // then immediately unlock AHardwareBuffer so no CPU lock lingers during burst capture!
+        // then immediately unlock AHardwareBuffer so no CPU lock lingers!
         if (slot.lockForCpu() && slot.lockedPtr != nullptr) {
             slot.sharpness = measureGreenSharpnessNeon(
                 static_cast<const uint16_t*>(slot.lockedPtr),
                 slot.width, slot.height, slot.rowStridePixels, cfa);
             slot.unlockFromCpu();
+        }
+
+        if (zslActive) {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (burstActive_ || !zslPreBufferEnabled_ || shutdownRequested_) {
+                slot.releaseImage();
+                continue;
+            }
+            auto it = pendingMetaByTs_.find(slot.timestampNs);
+            if (it != pendingMetaByTs_.end()) {
+                slot.iso = it->second.iso;
+                slot.exposureNs = it->second.exposureNs;
+                slot.metaAttached = true;
+                pendingMetaByTs_.erase(it);
+            }
+            const int heldInFlight = inFlightHeldSlots_.load(std::memory_order_relaxed);
+            const int allowedZsl = std::clamp(zslMaxSlots_, 2, std::max(2, info_.maxPinnedSlots - heldInFlight - 3));
+            while (static_cast<int>(zslSlots_.size()) >= allowedZsl && !zslSlots_.empty()) {
+                zslSlots_.front().releaseImage();
+                zslSlots_.erase(zslSlots_.begin());
+            }
+            zslSlots_.push_back(std::move(slot));
+            continue;
         }
 
         FrameCallback cbCopy;
@@ -473,13 +563,13 @@ void NativeRawRing::onImageAvailable(AImageReader* reader) {
                 slot.forceShastaDark = true;
             }
 
-            // Online Lucky-Imaging Eviction: keep BufferQueue >= 2 free slots at ALL times (0 OOM, 0 stalls)!
-            const int allowedActive = std::max(3, info_.maxPinnedSlots);
+            // Online Lucky-Imaging Eviction: keep BufferQueue >= 2 free slots at ALL times
+            const int heldInFlight = inFlightHeldSlots_.load(std::memory_order_relaxed);
+            const int allowedActive = std::max(3, info_.maxPinnedSlots - heldInFlight);
 
             if (static_cast<int>(activeSlots_.size()) < allowedActive) {
                 activeSlots_.push_back(std::move(slot));
             } else {
-                // Find the blurriest non-Shasta slot currently pinned
                 int worstIdx = -1;
                 double worstSharp = 1e30;
                 for (size_t i = 0; i < activeSlots_.size(); ++i) {
@@ -517,60 +607,91 @@ void NativeRawRing::onImageAvailable(AImageReader* reader) {
     }
 }
 
-bool NativeRawRing::finalizeSabreBurstInternal(
+uint64_t NativeRawRing::detachActiveBurst() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    burstActive_ = false;
+    if (activeSlots_.empty()) {
+        pendingMetaByTs_.clear();
+        return 0ULL;
+    }
+
+    for (auto& s : activeSlots_) {
+        if (!s.metaAttached) {
+            auto it = pendingMetaByTs_.find(s.timestampNs);
+            if (it != pendingMetaByTs_.end()) {
+                s.iso = it->second.iso;
+                s.exposureNs = it->second.exposureNs;
+                s.forceShastaDark = s.forceShastaDark || it->second.forceShastaDark;
+                s.metaAttached = true;
+            }
+        }
+        if (s.iso <= 0) s.iso = fallbackIso_;
+        if (s.exposureNs <= 0) s.exposureNs = fallbackExpNs_;
+    }
+    pendingMetaByTs_.clear();
+
+    auto detached = std::make_unique<DetachedBurst>();
+    detached->burstId = gGlobalBurstIdCounter.fetch_add(1, std::memory_order_relaxed);
+    detached->cfaPattern = cfaPattern_;
+    detached->blackLevel = blackLevel_;
+    detached->whiteLevel = whiteLevel_;
+    detached->hdrPlusEnhanced = hdrPlusEnhanced_;
+    detached->isNightMode = isNightMode_;
+    detached->isLongExposure = isLongExposure_;
+    detached->isPureZero = isPureZero_;
+    detached->fallbackIso = fallbackIso_;
+    detached->fallbackExpNs = fallbackExpNs_;
+    detached->totalReceived = totalReceivedCount_;
+    detached->evictedCount = evictedCount_;
+    detached->slots = std::move(activeSlots_);
+    activeSlots_.clear();
+    totalReceivedCount_ = 0;
+    evictedCount_ = 0;
+
+    const int pinnedNow = static_cast<int>(detached->slots.size());
+    inFlightHeldSlots_.fetch_add(pinnedNow, std::memory_order_relaxed);
+    const uint64_t id = detached->burstId;
+    detachedBursts_.emplace(id, std::move(detached));
+    return id;
+}
+
+void NativeRawRing::discardDetachedBurst(uint64_t burstId) {
+    std::unique_ptr<DetachedBurst> doomed;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        auto it = detachedBursts_.find(burstId);
+        if (it == detachedBursts_.end()) return;
+        doomed = std::move(it->second);
+        detachedBursts_.erase(it);
+    }
+    if (doomed) {
+        const int n = static_cast<int>(doomed->slots.size());
+        doomed->slots.clear();
+        inFlightHeldSlots_.fetch_sub(n, std::memory_order_relaxed);
+    }
+}
+
+bool NativeRawRing::alignDetachedBurstInternal(
+    DetachedBurst& burst,
     int lscCols,
     int lscRows,
     const float* lscRgba,
     FinalizedNativeBurst& outBurst,
     std::vector<RawRingSlot>& outLockedSlots) {
-    std::vector<RawRingSlot> slots;
-    int cfa = 3;
-    float blk = 64.0f;
-    float wht = 1023.0f;
-    bool hdrPlus = true;
-    bool nightMode = false;
-    int fallbackIso = 100;
-    int64_t fallbackExpNs = 16000000;
-    int totalRec = 0;
-    int evicted = 0;
-    uint64_t burstId = 0;
+    std::vector<RawRingSlot> slots = std::move(burst.slots);
+    burst.slots.clear();
+    if (slots.empty()) return false;
 
-    {
-        std::lock_guard<std::mutex> lock(mtx_);
-        burstActive_ = false;
-        if (activeSlots_.empty()) {
-            pendingMetaByTs_.clear();
-            return false;
-        }
-        // Apply any late-arrived capture results before moving slots out
-        for (auto& s : activeSlots_) {
-            if (!s.metaAttached) {
-                auto it = pendingMetaByTs_.find(s.timestampNs);
-                if (it != pendingMetaByTs_.end()) {
-                    s.iso = it->second.iso;
-                    s.exposureNs = it->second.exposureNs;
-                    s.forceShastaDark = s.forceShastaDark || it->second.forceShastaDark;
-                    s.metaAttached = true;
-                }
-            }
-            if (s.iso <= 0) s.iso = fallbackIso_;
-            if (s.exposureNs <= 0) s.exposureNs = fallbackExpNs_;
-        }
-        pendingMetaByTs_.clear();
-
-        slots = std::move(activeSlots_);
-        activeSlots_.clear();
-        cfa = cfaPattern_;
-        blk = blackLevel_;
-        wht = whiteLevel_;
-        hdrPlus = hdrPlusEnhanced_;
-        nightMode = isNightMode_;
-        fallbackIso = fallbackIso_;
-        fallbackExpNs = fallbackExpNs_;
-        totalRec = totalReceivedCount_;
-        evicted = evictedCount_;
-        burstId = gGlobalBurstIdCounter.fetch_add(1, std::memory_order_relaxed);
-    }
+    const int cfa = burst.cfaPattern;
+    const float blk = burst.blackLevel;
+    const float wht = burst.whiteLevel;
+    const bool hdrPlus = burst.hdrPlusEnhanced;
+    const bool nightMode = burst.isNightMode;
+    const int fallbackIso = burst.fallbackIso;
+    const int64_t fallbackExpNs = burst.fallbackExpNs;
+    const int totalRec = burst.totalReceived;
+    int evicted = burst.evictedCount;
+    const uint64_t burstId = burst.burstId;
 
     auto t0 = std::chrono::steady_clock::now();
 
@@ -598,19 +719,28 @@ bool NativeRawRing::finalizeSabreBurstInternal(
 
     std::vector<bool> keep(slots.size(), false);
     keep[refIdx] = true;
-    const double sharpCutoff = bestSharp * (nightMode ? 0.80 : 0.86);
-    const size_t minNormalKeep = nightMode ? 8U : 7U;
-    for (size_t rank = 0; rank < normalIndices.size(); ++rank) {
-        int idx = normalIndices[rank];
-        if (rank < minNormalKeep || slots[idx].sharpness >= sharpCutoff) {
-            keep[idx] = true;
+    if (burst.isLongExposure) {
+        // Long Exposure keeps 100% of frames for continuous smooth motion trails!
+        std::fill(keep.begin(), keep.end(), true);
+    } else if (burst.isPureZero) {
+        // Pure Zero keeps strictly the single sharpest Reference frame (zero multi-frame merge!)
+    } else {
+        const double sharpCutoff = bestSharp * (nightMode ? 0.78 : 0.83);
+        const size_t minNormalKeep = std::max<size_t>(
+            nightMode ? 8U : 7U,
+            (normalIndices.size() * 3U) / 4U);
+        for (size_t rank = 0; rank < normalIndices.size(); ++rank) {
+            int idx = normalIndices[rank];
+            if (rank < minNormalKeep || slots[idx].sharpness >= sharpCutoff) {
+                keep[idx] = true;
+            }
+        }
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].forceShastaDark) keep[i] = true;
         }
     }
-    for (size_t i = 0; i < slots.size(); ++i) {
-        if (slots[i].forceShastaDark) keep[i] = true;
-    }
 
-    // Separate kept slots (Reference first, then normal frames, then Shasta dark last)
+    // Separate kept slots (Reference first, then normal frames, then up to 2 Shasta dark frames last)
     // and immediately delete rejected blurry slots so BufferQueue frees them right now!
     std::vector<RawRingSlot> keptSlots;
     keptSlots.reserve(slots.size());
@@ -630,14 +760,16 @@ bool NativeRawRing::finalizeSabreBurstInternal(
             keptSlots.push_back(std::move(slots[i]));
         }
     }
-    // Keep only the latest Shasta dark frame if multiple were flagged
     if (!shastaIndices.empty()) {
-        int lastShasta = shastaIndices.back();
-        for (size_t k = 0; k + 1 < shastaIndices.size(); ++k) {
+        // Keep up to 2 underexposed Shasta highlight brackets for cleaner HDR+ Enhanced skies!
+        const size_t keepShastaFrom = (shastaIndices.size() > 2U) ? (shastaIndices.size() - 2U) : 0U;
+        for (size_t k = 0; k < keepShastaFrom; ++k) {
             slots[shastaIndices[k]].releaseImage();
             ++evicted;
         }
-        keptSlots.push_back(std::move(slots[lastShasta]));
+        for (size_t k = keepShastaFrom; k < shastaIndices.size(); ++k) {
+            keptSlots.push_back(std::move(slots[shastaIndices[k]]));
+        }
     }
     slots.clear();
 
@@ -706,7 +838,7 @@ bool NativeRawRing::finalizeSabreBurstInternal(
         auto& fv = outBurst.frames[i];
         const double curEv = static_cast<double>(std::max(50, s.iso)) *
                              static_cast<double>(std::max<int64_t>(1, s.exposureNs));
-        const bool isDark = s.forceShastaDark || (curEv < refEv * 0.62);
+        const bool isDark = !burst.isLongExposure && (s.forceShastaDark || (curEv < refEv * 0.62));
         float gainMatch = 1.0f;
         if (isDark) {
             const double fallbackScale = hdrPlus ? 0.28 : 0.35;
@@ -727,17 +859,17 @@ bool NativeRawRing::finalizeSabreBurstInternal(
         fv.mappedViaAhbLock = s.lockedViaAhb;
     }
 
-    // Parallel alignment across up to 3 background-priority threads (leaves Cortex-A725 cores free for UI + 60fps GL viewfinder!)
+    // Parallel ARMv9 NEON alignment across up to 4 performance-core threads (nice -4, strictly below UI/GL -8)
     const size_t alignCount = lockedSlots.size() > 1 ? (lockedSlots.size() - 1) : 0;
     if (alignCount > 0) {
-        const size_t numWorkers = std::min<size_t>(3, alignCount);
+        const size_t numWorkers = std::min<size_t>(4, alignCount);
         std::atomic<size_t> nextTask {1};
         std::vector<std::thread> workers;
         workers.reserve(numWorkers);
 
         for (size_t t = 0; t < numWorkers; ++t) {
             workers.emplace_back([&]() {
-                setpriority(PRIO_PROCESS, 0, 10);
+                setpriority(PRIO_PROCESS, 0, -4);
                 while (true) {
                     size_t idx = nextTask.fetch_add(1, std::memory_order_relaxed);
                     if (idx >= lockedSlots.size()) break;
@@ -762,14 +894,147 @@ bool NativeRawRing::finalizeSabreBurstInternal(
     __android_log_print(
         ANDROID_LOG_INFO, kLogTag,
         "Finalized Native RAW16 Burst #%llu (%s): recv=%d kept=%d evict=%d align=%.1fms mode=%s ahbFmt=0x%x stride=%d",
-        static_cast<unsigned long long>(burstId), nightMode ? "Night" : "Sabre",
+        static_cast<unsigned long long>(burstId),
+        burst.isLongExposure ? "LongExp" : (burst.isPureZero ? "PureZero" : (nightMode ? "Night" : "Sabre")),
         totalRec, outBurst.keptCount, evicted,
         outBurst.alignDurationMs, outBurst.mappingMode.c_str(),
         outBurst.frames[0].ahbFormat, outBurst.frames[0].rowStridePixels);
     return true;
 }
 
-NativeVulkanDevelopSummary NativeRawRing::finalizeAndDevelopVulkan(
+namespace {
+
+/**
+ * Phase 5B Multi-Frame Aligned 16-bit Bayer Linear DNG Merger (4-thread background-priority):
+ * Preserves exact 2x2 Bayer CFA phase (snapping IC-LK tile shifts to even pixel offsets) and
+ * merges N aligned RAW16 frames using noise-adaptive Wiener shrinkage (or equal-weight averaging
+ * in Long Exposure mode) so Lightroom/RawTherapee receive massive shadow cleanliness & DR!
+ */
+void mergeMultiFrameBayerDng(
+    const FinalizedNativeBurst& aligned,
+    const std::vector<RawRingSlot>& slots,
+    const float blackLevel4[4],
+    float whiteLevel,
+    bool isLongExposure,
+    uint16_t* dstRaw16) {
+    const int w = aligned.width;
+    const int h = aligned.height;
+    const size_t nFrames = slots.size();
+    if (w <= 0 || h <= 0 || nFrames < 2 || !dstRaw16) return;
+
+    const auto* refPtr = static_cast<const uint16_t*>(slots[0].lockedPtr);
+    const int refStride = std::max(w, slots[0].rowStridePixels);
+    if (!refPtr) return;
+
+    // Collect valid aligned non-Shasta partner frames (or Shasta frames for bright highlight recovery!)
+    struct SrcFrame {
+        const uint16_t* ptr;
+        int stride;
+        float gainMatch;
+        bool isShasta;
+        int tileDx[kAlignTileCount];
+        int tileDy[kAlignTileCount];
+    };
+    std::vector<SrcFrame> srcs;
+    srcs.reserve(nFrames - 1);
+    for (size_t i = 1; i < nFrames; ++i) {
+        if (!slots[i].lockedPtr) continue;
+        SrcFrame sf {};
+        sf.ptr = static_cast<const uint16_t*>(slots[i].lockedPtr);
+        sf.stride = std::max(w, slots[i].rowStridePixels);
+        sf.gainMatch = aligned.frames[i].gainMatch;
+        sf.isShasta = aligned.frames[i].isShastaDark;
+        for (int t = 0; t < kAlignTileCount; ++t) {
+            // Snap to even 2-pixel Bayer shift so R always merges with R, G with G, B with B!
+            int dx = static_cast<int>(std::lrintf(aligned.frames[i].flowGrid[t * 2 + 0] * 0.5f)) * 2;
+            int dy = static_cast<int>(std::lrintf(aligned.frames[i].flowGrid[t * 2 + 1] * 0.5f)) * 2;
+            sf.tileDx[t] = dx;
+            sf.tileDy[t] = dy;
+        }
+        srcs.push_back(sf);
+    }
+    if (srcs.empty()) return;
+
+    // Sensor noise estimate in raw ADU units
+    const float maxRange = std::max(1.0f, whiteLevel - blackLevel4[0]);
+    const float isoFactor = std::sqrt(std::max(50.0f, static_cast<float>(aligned.refIso)) / 100.0f);
+    const float baseSigmaAdu = std::max(4.0f, maxRange * 0.0085f * isoFactor);
+    const float shotScaleAdu = std::max(0.25f, std::sqrt(maxRange * 0.0012f) * isoFactor);
+
+    auto processRows = [&](int yStart, int yEnd) {
+        setpriority(PRIO_PROCESS, 0, 10);
+        for (int y = yStart; y < yEnd; ++y) {
+            const int ty = std::clamp((y * kAlignTilesY) / h, 0, kAlignTilesY - 1);
+            const uint16_t* refRow = refPtr + static_cast<size_t>(y) * refStride;
+            uint16_t* dstRow = dstRaw16 + static_cast<size_t>(y) * w;
+            const int yParity = (y & 1) << 1;
+
+            for (int x = 0; x < w; ++x) {
+                const int tx = std::clamp((x * kAlignTilesX) / w, 0, kAlignTilesX - 1);
+                const int tileIdx = ty * kAlignTilesX + tx;
+                const float bl = blackLevel4[yParity | (x & 1)];
+                const float refRaw = static_cast<float>(refRow[x]);
+                const float refLin = std::max(0.0f, refRaw - bl);
+                const float sig = baseSigmaAdu + shotScaleAdu * std::sqrt(refLin);
+                const float s2 = sig * sig;
+                const float cutoff = sig * 4.0f;
+
+                float acc = refLin;
+                float wSum = 1.0f;
+
+                for (const auto& sf : srcs) {
+                    int sx = x + sf.tileDx[tileIdx];
+                    int sy = y + sf.tileDy[tileIdx];
+                    if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue;
+
+                    float rawK = static_cast<float>(sf.ptr[static_cast<size_t>(sy) * sf.stride + sx]);
+                    float linK = std::max(0.0f, rawK - bl) * sf.gainMatch;
+
+                    float wf = 0.0f;
+                    if (isLongExposure) {
+                        wf = 1.0f;
+                    } else if (sf.isShasta) {
+                        // Only let underexposed Shasta dark frame reinforce near-clipped highlights
+                        if (refRaw >= whiteLevel * 0.88f) {
+                            wf = 2.0f;
+                        }
+                    } else {
+                        float diff = std::abs(linK - refLin);
+                        if (diff < cutoff) {
+                            float d2 = diff * diff;
+                            float excess = std::max(0.0f, d2 - 1.5f * s2);
+                            wf = 1.0f / (1.0f + excess / (2.0f * s2));
+                        }
+                    }
+                    acc += linK * wf;
+                    wSum += wf;
+                }
+
+                float merged = bl + (acc / wSum);
+                int outInt = static_cast<int>(std::lrintf(std::clamp(merged, 0.0f, whiteLevel)));
+                dstRow[x] = static_cast<uint16_t>(outInt);
+            }
+        }
+    };
+
+    constexpr int kThreads = 4;
+    std::thread workers[kThreads - 1];
+    const int chunk = (h + kThreads - 1) / kThreads;
+    for (int t = 0; t < kThreads - 1; ++t) {
+        int ys = t * chunk;
+        int ye = std::min(h, ys + chunk);
+        workers[t] = std::thread(processRows, ys, ye);
+    }
+    processRows((kThreads - 1) * chunk, h);
+    for (int t = 0; t < kThreads - 1; ++t) {
+        if (workers[t].joinable()) workers[t].join();
+    }
+}
+
+} // namespace
+
+NativeVulkanDevelopSummary NativeRawRing::developDetachedBurstVulkan(
+    uint64_t burstId,
     const float blackLevel4[4],
     const float awbGains[3],
     const float ccmColumnMajor[9],
@@ -784,56 +1049,102 @@ NativeVulkanDevelopSummary NativeRawRing::finalizeAndDevelopVulkan(
     const VkGradeParams& grade,
     uint8_t* outDngRaw16Dst,
     size_t outDngRaw16Capacity,
+    bool mergedMultiFrameDng,
+    bool ultraHdrEnabled,
+    const JpegExifInfo* exif,
     int outFd) {
-    setpriority(PRIO_PROCESS, 0, 10);
+    // Burst NEON alignment on performance cores (-4), then immediately demote to efficiency cores (+10)
+    setpriority(PRIO_PROCESS, 0, -4);
     NativeVulkanDevelopSummary summary;
+
+    std::unique_ptr<DetachedBurst> burst;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        auto it = detachedBursts_.find(burstId);
+        if (it == detachedBursts_.end()) {
+            setpriority(PRIO_PROCESS, 0, 10);
+            summary.errorMsg = "Detached RAW16 burst not found";
+            return summary;
+        }
+        burst = std::move(it->second);
+        detachedBursts_.erase(it);
+    }
+
+    const int initialPinnedSlots = static_cast<int>(burst->slots.size());
+    struct HeldSlotReleaseGuard {
+        std::atomic<int>& counter;
+        int remaining;
+        void releaseEarly(int count) {
+            if (count <= 0) return;
+            int dec = std::min(count, remaining);
+            remaining -= dec;
+            counter.fetch_sub(dec, std::memory_order_relaxed);
+        }
+        ~HeldSlotReleaseGuard() {
+            if (remaining > 0) {
+                counter.fetch_sub(remaining, std::memory_order_relaxed);
+            }
+        }
+    } slotGuard {inFlightHeldSlots_, initialPinnedSlots};
+
+    const int cfa = burst->cfaPattern;
+    const float whiteLevel = burst->whiteLevel;
+    const bool hdrPlus = burst->hdrPlusEnhanced;
+    const bool nightMode = burst->isNightMode;
+    const bool isLongExposure = burst->isLongExposure;
+    const bool isPureZero = burst->isPureZero;
 
     FinalizedNativeBurst aligned;
     std::vector<RawRingSlot> slots;
-    if (!finalizeSabreBurstInternal(lscCols, lscRows, lscRgba, aligned, slots) ||
-        aligned.frames.empty() || slots.size() != aligned.frames.size()) {
+    const bool alignedOk = alignDetachedBurstInternal(*burst, lscCols, lscRows, lscRgba, aligned, slots);
+
+    // Immediately demote to efficiency cores for DNG merge, Vulkan Queue 1 LowPrio submit, JPEG & flash I/O
+    setpriority(PRIO_PROCESS, 0, 10);
+
+    if (!alignedOk || aligned.frames.empty() || slots.size() != aligned.frames.size()) {
+        slots.clear();
         summary.errorMsg = "No aligned RAW16 frames available";
         return summary;
     }
 
-    int cfa = 3;
-    float whiteLevel = 1023.0f;
-    bool hdrPlus = true;
-    bool nightMode = false;
-    {
-        std::lock_guard<std::mutex> lock(mtx_);
-        cfa = cfaPattern_;
-        whiteLevel = whiteLevel_;
-        hdrPlus = hdrPlusEnhanced_;
-        nightMode = isNightMode_;
+    const int keptNow = static_cast<int>(slots.size());
+    if (initialPinnedSlots > keptNow) {
+        slotGuard.releaseEarly(initialPinnedSlots - keptNow);
     }
 
     summary.refTimestampNs = aligned.refTimestampNs;
 
-    // Phase 4 Zero-Heap DNG Export: pack the sharpest Lucky-Imaging Reference RAW16 frame tightly
-    // into caller's DirectByteBuffer BEFORE unlocking the AHardwareBuffer for Mali-G720 import!
+    // Phase 5B DNG Export: Multi-Frame Merged 16-bit Bayer Linear DNG (4-thread Wiener merge)
+    // OR Single-Frame Pure Reference DNG (when Pure Zero or user selects Single DNG)!
     if (outDngRaw16Dst != nullptr && slots[0].lockedPtr != nullptr) {
         const size_t rowBytes = static_cast<size_t>(aligned.width) * 2ULL;
         const size_t totalBytes = rowBytes * static_cast<size_t>(aligned.height);
-        const size_t srcStrideBytes = static_cast<size_t>(std::max(aligned.width, slots[0].rowStridePixels)) * 2ULL;
         if (outDngRaw16Capacity >= totalBytes && rowBytes > 0) {
-            const auto* srcBase = static_cast<const uint8_t*>(slots[0].lockedPtr);
-            if (srcStrideBytes == rowBytes) {
-                std::memcpy(outDngRaw16Dst, srcBase, totalBytes);
+            if (mergedMultiFrameDng && !isPureZero && slots.size() >= 2) {
+                mergeMultiFrameBayerDng(
+                    aligned, slots, blackLevel4, whiteLevel, isLongExposure,
+                    reinterpret_cast<uint16_t*>(outDngRaw16Dst));
+                summary.dngRaw16Written = true;
+                summary.mergedDngWritten = true;
             } else {
-                for (int y = 0; y < aligned.height; ++y) {
-                    std::memcpy(
-                        outDngRaw16Dst + static_cast<size_t>(y) * rowBytes,
-                        srcBase + static_cast<size_t>(y) * srcStrideBytes,
-                        rowBytes);
+                const size_t srcStrideBytes = static_cast<size_t>(std::max(aligned.width, slots[0].rowStridePixels)) * 2ULL;
+                const auto* srcBase = static_cast<const uint8_t*>(slots[0].lockedPtr);
+                if (srcStrideBytes == rowBytes) {
+                    std::memcpy(outDngRaw16Dst, srcBase, totalBytes);
+                } else {
+                    for (int y = 0; y < aligned.height; ++y) {
+                        std::memcpy(
+                            outDngRaw16Dst + static_cast<size_t>(y) * rowBytes,
+                            srcBase + static_cast<size_t>(y) * srcStrideBytes,
+                            rowBytes);
+                    }
                 }
+                summary.dngRaw16Written = true;
+                summary.mergedDngWritten = false;
             }
-            summary.dngRaw16Written = true;
         }
     }
 
-    // Unlock CPU AHardwareBuffer mappings BEFORE Mali-G720 imports them as VK_FORMAT_R16_UINT!
-    // (For plane-fallback slots without AHB lock, keep pointer valid for staging fallback.)
     VkDevelopRequest vkReq;
     vkReq.rawWidth = aligned.width;
     vkReq.rawHeight = aligned.height;
@@ -847,21 +1158,39 @@ NativeVulkanDevelopSummary NativeRawRing::finalizeAndDevelopVulkan(
     vkReq.lscRgba = lscRgba;
 
     const float maxGain = nightMode ? 6.5f : 4.6f;
-    float effectiveGain = std::clamp(
-        std::min(std::max(photoRawGain, aligned.aeStats.autoExposureGain), aligned.aeStats.maxHighlightGain),
-        0.60f, maxGain);
+    float effectiveGain;
+    if (grade.evBiasGainMul < 0.0f) {
+        // Manual ISO / Shutter mode: honor sensor's actual captured exposure directly
+        // instead of letting Green Auto-Exposure undo the user's manual ISO/shutter choice!
+        effectiveGain = std::clamp(photoRawGain, 0.35f, maxGain);
+    } else {
+        const float evBias = std::clamp(grade.evBiasGainMul, 0.25f, 4.0f);
+        const float baseAe = std::min(std::max(photoRawGain, aligned.aeStats.autoExposureGain), aligned.aeStats.maxHighlightGain);
+        // When user deliberately dials EV != 0, apply the EV multiplier cleanly without clamping it back to 0 EV!
+        const float evCeil = aligned.aeStats.maxHighlightGain * std::max(1.0f, evBias);
+        effectiveGain = std::clamp(std::min(baseAe * evBias, evCeil), 0.25f, maxGain);
+    }
     vkReq.rawGain = effectiveGain;
     vkReq.blackFloor = aligned.aeStats.blackFloor;
     vkReq.iso = aligned.refIso;
-    vkReq.hdrPlusEnhanced = hdrPlus || nightMode;
+    vkReq.hdrPlusEnhanced = (hdrPlus || nightMode) && !isPureZero;
     vkReq.isNightMode = nightMode;
+    vkReq.isLongExposure = isLongExposure;
+    vkReq.isPureZero = isPureZero;
+    vkReq.ultraHdrEnabled = ultraHdrEnabled && !isPureZero;
     vkReq.sensorRotation = sensorRotation;
     vkReq.mirrorX = mirrorX;
     vkReq.zoomRatio = zoomRatio;
-    vkReq.upscaleFactor = upscaleFactor;
+    vkReq.upscaleFactor = isPureZero ? 1.0f : upscaleFactor;
     vkReq.jpegQuality = 98;
     vkReq.outFd = outFd;
     vkReq.grade = grade;
+    if (exif != nullptr) {
+        vkReq.hasExif = true;
+        vkReq.exif = *exif;
+        vkReq.exif.iso = aligned.refIso;
+        vkReq.exif.exposureNs = aligned.refExposureNs;
+    }
     vkReq.frames.resize(slots.size());
 
     for (size_t i = 0; i < slots.size(); ++i) {
@@ -880,7 +1209,6 @@ NativeVulkanDevelopSummary NativeRawRing::finalizeAndDevelopVulkan(
 
     VkDevelopOutput vkOut = VulkanComputeEngine::instance().developSabreBurstToJpegFd(vkReq);
 
-    // Immediately return all AImage* DMA-BUF slots back to AImageReader!
     slots.clear();
 
     summary.ok = vkOut.ok;
@@ -890,6 +1218,7 @@ NativeVulkanDevelopSummary NativeRawRing::finalizeAndDevelopVulkan(
     summary.refExposureNs = aligned.refExposureNs;
     summary.hadHighlightBracket = aligned.hadHighlightBracket;
     summary.usedCustomLut = vkOut.usedCustomLut;
+    summary.wroteUltraHdr = vkOut.wroteUltraHdr;
     summary.keptFrames = aligned.keptCount;
     summary.zeroCopyAhbFrames = vkOut.zeroCopyAhbFrames;
     summary.alignDurationMs = aligned.alignDurationMs;
@@ -899,6 +1228,38 @@ NativeVulkanDevelopSummary NativeRawRing::finalizeAndDevelopVulkan(
     summary.thumbRgba160 = std::move(vkOut.thumbRgba160);
     summary.errorMsg = std::move(vkOut.errorMsg);
     return summary;
+}
+
+NativeVulkanDevelopSummary NativeRawRing::finalizeAndDevelopVulkan(
+    const float blackLevel4[4],
+    const float awbGains[3],
+    const float ccmColumnMajor[9],
+    int lscCols,
+    int lscRows,
+    const float* lscRgba,
+    float photoRawGain,
+    int sensorRotation,
+    bool mirrorX,
+    float zoomRatio,
+    float upscaleFactor,
+    const VkGradeParams& grade,
+    uint8_t* outDngRaw16Dst,
+    size_t outDngRaw16Capacity,
+    bool mergedMultiFrameDng,
+    bool ultraHdrEnabled,
+    const JpegExifInfo* exif,
+    int outFd) {
+    uint64_t burstId = detachActiveBurst();
+    if (burstId == 0ULL) {
+        NativeVulkanDevelopSummary empty;
+        empty.errorMsg = "No captured RAW16 frames available";
+        return empty;
+    }
+    return developDetachedBurstVulkan(
+        burstId, blackLevel4, awbGains, ccmColumnMajor,
+        lscCols, lscRows, lscRgba, photoRawGain, sensorRotation,
+        mirrorX, zoomRatio, upscaleFactor, grade,
+        outDngRaw16Dst, outDngRaw16Capacity, mergedMultiFrameDng, ultraHdrEnabled, exif, outFd);
 }
 
 } // namespace lumapro

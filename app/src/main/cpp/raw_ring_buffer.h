@@ -106,7 +106,9 @@ struct NativeVulkanDevelopSummary {
     int64_t refTimestampNs = 0;
     bool hadHighlightBracket = false;
     bool dngRaw16Written = false;
+    bool mergedDngWritten = false;
     bool usedCustomLut = false;
+    bool wroteUltraHdr = false;
     int keptFrames = 0;
     int zeroCopyAhbFrames = 0;
     double alignDurationMs = 0.0;
@@ -135,6 +137,9 @@ public:
     ANativeWindow* getWindow() const { return window_; }
     RawRingInfo info() const;
 
+    void setZslPreBuffer(bool enabled, int cfaPattern, int maxSlots = 8);
+    int getZslBufferedCount() const;
+
     bool startBurst(
         int targetCount,
         bool usesShasta,
@@ -144,7 +149,10 @@ public:
         float whiteLevel,
         bool hdrPlusEnhanced,
         int fallbackIso,
-        int64_t fallbackExpNs);
+        int64_t fallbackExpNs,
+        bool useZslPreBuffer = false,
+        bool isLongExposure = false,
+        bool isPureZero = false);
 
     void cancelBurst();
 
@@ -154,12 +162,37 @@ public:
     int getBurstKeptCount() const;
 
     /**
-     * Phase 4 Unified End-to-End Zero-Copy Pipeline (Photo 50MP/12MP, Night Mode RAW, RAW+DNG, 3D LUT):
-     * 1) Runs 4-thread ARMv9 NEON 4-Level Pyramid IC-LK alignment on active burst slots,
-     * 2) Optionally packs the sharpest Lucky-Imaging Reference RAW16 directly into caller's DirectByteBuffer for DNG,
-     * 3) Unlocks AHardwareBuffers immediately so Mali-G720 imports them zero-copy as VK_FORMAT_R16_UINT,
-     * 4) Dispatches Vulkan 1.3 Compute strips (with optional 3D .cube LUT & Night LTM) -> Streaming Q98 JPEG to `outFd`,
-     * 5) Immediately releases all AImage* slots back to AImageReader (0 MB Java Bitmap Heap, 0 OOM!).
+     * Phase 5A/5B True Async FIFO Capture-to-Processing Decoupling:
+     * Immediately detaches active burst slots (<0.05ms) into an owned DetachedBurst handle and
+     * clears burstActive_ so the camera ring can immediately capture Burst #2 while Burst #1
+     * aligns and develops asynchronously on Vulkan queue #1!
+     */
+    uint64_t detachActiveBurst();
+    void discardDetachedBurst(uint64_t burstId);
+
+    NativeVulkanDevelopSummary developDetachedBurstVulkan(
+        uint64_t burstId,
+        const float blackLevel4[4],
+        const float awbGains[3],
+        const float ccmColumnMajor[9],
+        int lscCols,
+        int lscRows,
+        const float* lscRgba,
+        float photoRawGain,
+        int sensorRotation,
+        bool mirrorX,
+        float zoomRatio,
+        float upscaleFactor,
+        const VkGradeParams& grade,
+        uint8_t* outDngRaw16Dst,
+        size_t outDngRaw16Capacity,
+        bool mergedMultiFrameDng,
+        bool ultraHdrEnabled,
+        const JpegExifInfo* exif,
+        int outFd);
+
+    /**
+     * Legacy convenience wrapper: detaches active burst and develops it synchronously on caller thread.
      */
     NativeVulkanDevelopSummary finalizeAndDevelopVulkan(
         const float blackLevel4[4],
@@ -176,16 +209,36 @@ public:
         const VkGradeParams& grade,
         uint8_t* outDngRaw16Dst,
         size_t outDngRaw16Capacity,
+        bool mergedMultiFrameDng,
+        bool ultraHdrEnabled,
+        const JpegExifInfo* exif,
         int outFd);
 
     void shutdown();
 
 private:
+    struct DetachedBurst {
+        uint64_t burstId = 0;
+        int cfaPattern = 3;
+        float blackLevel = 64.0f;
+        float whiteLevel = 1023.0f;
+        bool hdrPlusEnhanced = true;
+        bool isNightMode = false;
+        bool isLongExposure = false;
+        bool isPureZero = false;
+        int fallbackIso = 100;
+        int64_t fallbackExpNs = 16000000;
+        int totalReceived = 0;
+        int evictedCount = 0;
+        std::vector<RawRingSlot> slots;
+    };
+
     NativeRawRing() = default;
     static void onImageAvailableStatic(void* context, AImageReader* reader);
     void onImageAvailable(AImageReader* reader);
 
-    bool finalizeSabreBurstInternal(
+    bool alignDetachedBurstInternal(
+        DetachedBurst& burst,
         int lscCols,
         int lscRows,
         const float* lscRgba,
@@ -202,9 +255,14 @@ private:
     std::mutex callbackMtx_;
     bool shutdownRequested_ = false;
     bool burstActive_ = false;
+    bool zslPreBufferEnabled_ = false;
+    int zslMaxSlots_ = 8;
+    int zslCfaPattern_ = 3;
     int targetCount_ = 0;
     bool usesShasta_ = false;
     bool isNightMode_ = false;
+    bool isLongExposure_ = false;
+    bool isPureZero_ = false;
     int cfaPattern_ = 3;
     float blackLevel_ = 64.0f;
     float whiteLevel_ = 1023.0f;
@@ -214,8 +272,11 @@ private:
 
     int totalReceivedCount_ = 0;
     int evictedCount_ = 0;
+    std::atomic<int> inFlightHeldSlots_ {0};
     std::vector<RawRingSlot> activeSlots_;
+    std::vector<RawRingSlot> zslSlots_;
     std::unordered_map<int64_t, BurstFrameMeta> pendingMetaByTs_;
+    std::unordered_map<uint64_t, std::unique_ptr<DetachedBurst>> detachedBursts_;
 };
 
 } // namespace lumapro
