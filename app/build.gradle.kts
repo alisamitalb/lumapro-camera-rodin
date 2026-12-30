@@ -13,8 +13,8 @@ android {
         applicationId = "com.lumapro.camera"
         minSdk = 28
         targetSdk = 35
-        versionCode = 51
-        versionName = "15.0.0-beta1"
+        versionCode = 52
+        versionName = "15.0.0-beta1.3"
 
         ndk {
             abiFilters += "arm64-v8a"

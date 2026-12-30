@@ -3858,7 +3858,7 @@ class LumaCameraController(
                         ultraHdrEnabled = ultraHdr,
                         aperture = aperture,
                         focalLengthMm = focal,
-                        exifSoftware = "LumaPro v15.0.0-beta1 (Vulkan1.3-Q1-AHB$exifExtras)",
+                        exifSoftware = "LumaPro v15.0.0-beta1.3 (Vulkan1.3-Q1-AHB$exifExtras)",
                         exifDateTime = exifDate,
                         outFd = it.fd,
                     )

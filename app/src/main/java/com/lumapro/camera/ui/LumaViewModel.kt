@@ -136,9 +136,17 @@ class LumaViewModel(application: Application) : AndroidViewModel(application) {
     private var lastFocusTickDist: Float = 0.0f
     private var wasHorizonLevel: Boolean = false
 
-    private val audioMonitor = AudioLevelMonitor(viewModelScope) { db ->
+    private val audioMonitor = AudioLevelMonitor(viewModelScope) { dbL, dbR ->
         if (!_uiState.value.isRecording) {
-            _uiState.update { it.copy(telemetry = it.telemetry.copy(audioDbLevel = db)) }
+            _uiState.update {
+                it.copy(
+                    telemetry = it.telemetry.copy(
+                        audioDbLevel = maxOf(dbL, dbR),
+                        audioDbLeft = dbL,
+                        audioDbRight = dbR,
+                    )
+                )
+            }
         }
     }
 
@@ -1046,19 +1054,50 @@ class LumaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleLogRec709Preview() {
+        soundEngine.playUiTap()
+        val next = !_uiState.value.grade.logRec709Preview
+        updateGrade { it.copy(logRec709Preview = next) }
+        showMinimalCornerStatus(if (next) "معاينة Rec.709 (تسجيل Log خام)" else "معاينة Log خام")
+    }
+
+    fun toggleAudioWindFilter() {
+        soundEngine.playUiTap()
+        val next = !_uiState.value.controls.audioWindFilterEnabled
+        audioMonitor.windFilterEnabled = next
+        updateControls { it.copy(audioWindFilterEnabled = next) }
+        showMinimalCornerStatus(if (next) "فلتر الرياح HPF 120Hz مفعّل" else "إيقاف فلتر الرياح HPF")
+    }
+
     fun setVideoQuality(q: VideoQualityPreset) {
         if (_uiState.value.isRecording) return
         _uiState.update { s ->
-            cameraController.updateModeOrFormat(s.mode, s.photoFormat, s.videoPipeline, q, s.aspectRatio, s.videoFps, s.videoBitrate, s.videoEncoder)
-            s.copy(videoQuality = q)
+            // Verified rodin HAL limit: no 4K/2.7K @ 120fps -> step down to 60fps if user picks 4K/2.7K while at 120fps
+            val safeFps = if (s.videoFps == VideoFps.FPS_120 && (q == VideoQualityPreset.UHD_4K || q == VideoQualityPreset.QHD_27K)) {
+                VideoFps.FPS_60
+            } else s.videoFps
+            cameraController.updateModeOrFormat(s.mode, s.photoFormat, s.videoPipeline, q, s.aspectRatio, safeFps, s.videoBitrate, s.videoEncoder)
+            s.copy(videoQuality = q, videoFps = safeFps)
         }
     }
 
     fun setVideoFps(fps: VideoFps) {
         if (_uiState.value.isRecording) return
+        val isUw = _uiState.value.activeLens?.zoomLabel == "0.6x"
+        val effectiveFps = if (isUw && fps.fps > 30) VideoFps.FPS_30 else fps
         _uiState.update { s ->
-            cameraController.updateModeOrFormat(s.mode, s.photoFormat, s.videoPipeline, s.videoQuality, s.aspectRatio, fps, s.videoBitrate, s.videoEncoder)
-            s.copy(videoFps = fps)
+            val safeQuality = if (effectiveFps == VideoFps.FPS_120 &&
+                (s.videoQuality == VideoQualityPreset.UHD_4K || s.videoQuality == VideoQualityPreset.QHD_27K)
+            ) {
+                VideoQualityPreset.FHD_1080
+            } else s.videoQuality
+            cameraController.updateModeOrFormat(s.mode, s.photoFormat, s.videoPipeline, safeQuality, s.aspectRatio, effectiveFps, s.videoBitrate, s.videoEncoder)
+            s.copy(videoQuality = safeQuality, videoFps = effectiveFps)
+        }
+        if (isUw && fps.fps > 30) {
+            showMinimalCornerStatus("الواسعة 0.6x تدعم حتى 30fps فقط")
+        } else if (effectiveFps == VideoFps.FPS_120) {
+            showMinimalCornerStatus("1080p·120fps (الحد المدعوم على rodin)")
         }
     }
 
@@ -1839,7 +1878,11 @@ class LumaViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { s ->
                         s.copy(
                             recordingSec = if (ticks % 8 == 0) s.recordingSec + 1 else s.recordingSec,
-                            telemetry = if (recDb != null) s.telemetry.copy(audioDbLevel = recDb) else s.telemetry
+                            telemetry = if (recDb != null) s.telemetry.copy(
+                                audioDbLevel = recDb,
+                                audioDbLeft = recDb,
+                                audioDbRight = (recDb - 0.8f).coerceIn(-60f, 0f),
+                            ) else s.telemetry
                         )
                     }
                 }

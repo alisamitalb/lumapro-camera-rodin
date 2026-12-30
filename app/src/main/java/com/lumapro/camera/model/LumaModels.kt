@@ -210,6 +210,7 @@ enum class VideoFps(val fps: Int) {
     FPS_25(25),
     FPS_30(30),
     FPS_60(60),
+    FPS_120(120),
 }
 
 enum class VideoBitrate(val mbps: Int) {
@@ -238,6 +239,13 @@ enum class ZebraLevel(val threshold: Float, val label: String) {
     ZEBRA_85(0.85f, "85%"),
     ZEBRA_95(0.95f, "95%"),
     ZEBRA_100(0.99f, "100%"),
+}
+
+enum class CinemaScopeMode(val labelAr: String, val badge: String) {
+    OFF("مغلق", "OFF"),
+    HISTOGRAM("هيستوغرام", "HIST"),
+    RGB_PARADE("ألوان RGB", "RGB"),
+    WAVEFORM("موجة IRE", "WAVE"),
 }
 
 enum class FilterCategory(val labelAr: String) {
@@ -378,6 +386,7 @@ data class ColorGradeParams(
     val lutIntensity: Float = 0.85f,
     val activeLutName: String? = null,
     val displayLutOnly: Boolean = false,
+    val logRec709Preview: Boolean = true, // Live Log -> Rec.709 monitoring assist on viewfinder ONLY (MP4 stays pure Log!)
     val focusPeaking: Boolean = false,
     val zebraLevel: ZebraLevel = ZebraLevel.OFF,
     val falseColor: Boolean = false,
@@ -532,10 +541,12 @@ data class ManualCameraControls(
     val videoEisEnabled: Boolean = false, // Opt-in EIS (OFF by default so 1x Video keeps full 24mm FOV with OIS!)
     val hdr10BitDirect: Boolean = false,
     val proUnprocessedMic: Boolean = true,
+    val audioWindFilterEnabled: Boolean = false, // 120Hz High-Pass Wind-Noise Filter (HPF)
     val showGrid: Boolean = true,
     val gridStyle: GridStyle = GridStyle.THIRDS,
     val showLevel: Boolean = true,
     val showHistogram: Boolean = false,
+    val scopeMode: CinemaScopeMode = CinemaScopeMode.OFF,
     val showBlackmagicBar: Boolean = false,
     val viewOutsideFrame: Boolean = true,
     val showDebugTelemetry: Boolean = false,
@@ -587,8 +598,12 @@ data class LiveTelemetry(
     val thermalStatus: Int = 0,
     val histogramSource: String = "PBO",
     val histogramBins: FloatArray = FloatArray(32),
+    val rgbParadeBins: FloatArray = FloatArray(48), // 16 R + 16 G + 16 B normalized parade bins
+    val waveformGrid: ByteArray = ByteArray(32 * 16), // 32 cols x 16 IRE vertical buckets (0..255 density)
     val clippedHighlightsPct: Float = 0f,
     val audioDbLevel: Float = -60f,
+    val audioDbLeft: Float = -60f,
+    val audioDbRight: Float = -60f,
     val freeStorageGb: Float = 0f,
     val actualStreamSizeLabel: String = "—",
     val detectedFaceCount: Int = 0,

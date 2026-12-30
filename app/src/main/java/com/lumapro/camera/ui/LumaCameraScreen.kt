@@ -339,7 +339,10 @@ fun LumaCameraScreen(viewModel: LumaViewModel) {
             enter = expandVertically(spring(stiffness = Spring.StiffnessMediumLow)) + fadeIn(),
             exit = shrinkVertically() + fadeOut()
         ) {
-            CleanBlackmagicBar(state = state)
+            CleanBlackmagicBar(
+                state = state,
+                onToggleRec709 = { viewModel.toggleLogRec709Preview() }
+            )
         }
 
         // 2. Clean Framed Viewfinder Stage — EXPLICIT LayoutDirection.Ltr fixes Arabic RTL mirrored touch/reticle!
@@ -1930,37 +1933,91 @@ private fun ShutterLoadingArc() {
 }
 
 @Composable
-private fun CleanBlackmagicBar(state: LumaUiState) {
+private fun CleanBlackmagicBar(
+    state: LumaUiState,
+    onToggleRec709: () -> Unit,
+) {
     val t = state.telemetry
     val remMin = FormatUtils.estimateRemainingMinutes(t.freeStorageGb, state.videoBitrate.mbps)
+    val isLog = state.grade.preset.category == FilterCategory.LOG
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(Color(0xFF0A0A0C))
-            .padding(horizontal = 16.dp, vertical = 5.dp),
+            .padding(horizontal = 12.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Text(
-            text = t.actualStreamSizeLabel,
-            color = IosYellow,
-            fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace
-        )
-        AudioVuBar(db = t.audioDbLevel)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = t.actualStreamSizeLabel,
+                color = IosYellow,
+                fontSize = 9.5.sp,
+                style = TabularNumStyle,
+            )
+            if (isLog) {
+                val recOn = state.grade.logRec709Preview
+                Surface(
+                    color = if (recOn) Color(0x2A30D158) else Color(0x18FFFFFF),
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.clickable(onClick = onToggleRec709)
+                ) {
+                    Text(
+                        text = if (recOn) "709" else "LOG",
+                        color = if (recOn) IosGreen else TextMuted,
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        style = TabularNumStyle,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                    )
+                }
+            }
+            if (state.controls.audioWindFilterEnabled) {
+                Surface(color = Color(0x2864D2FF), shape = RoundedCornerShape(6.dp)) {
+                    Text(
+                        text = "HPF",
+                        color = Color(0xFF64D2FF),
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Bold,
+                        style = TabularNumStyle,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                    )
+                }
+            }
+        }
+        StereoAudioVuBar(dbLeft = t.audioDbLeft, dbRight = t.audioDbRight)
         Text(
             text = "${"%.1f".format(t.freeStorageGb)}GB · ${remMin}m",
             color = TextMuted,
-            fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace
+            fontSize = 9.5.sp,
+            style = TabularNumStyle,
         )
     }
 }
 
 @Composable
-private fun AudioVuBar(db: Float) {
+private fun StereoAudioVuBar(dbLeft: Float, dbRight: Float) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        AudioVuChannelRow(label = "L", db = dbLeft)
+        AudioVuChannelRow(label = "R", db = dbRight)
+    }
+}
+
+@Composable
+private fun AudioVuChannelRow(label: String, db: Float) {
     val norm = ((db + 60f) / 60f).coerceIn(0f, 1f)
-    Row(horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(horizontalArrangement = Arrangement.spacedBy(1.8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = label,
+            color = TextMuted,
+            fontSize = 7.5.sp,
+            fontWeight = FontWeight.Bold,
+            style = TabularNumStyle,
+            modifier = Modifier.width(9.dp)
+        )
         for (i in 0 until 12) {
             val active = norm >= (i + 1) / 12f
             val col = when {
@@ -1972,8 +2029,8 @@ private fun AudioVuBar(db: Float) {
             Box(
                 modifier = Modifier
                     .width(4.dp)
-                    .height(8.dp)
-                    .clip(RoundedCornerShape(2.dp))
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(1.5.dp))
                     .background(col)
             )
         }
@@ -2477,6 +2534,14 @@ private fun VideoAndBlackmagicTabContent(state: LumaUiState, viewModel: LumaView
             CleanSwitchRow("تثبيت إلكتروني EIS (قص ~1.2x)", state.controls.videoEisEnabled) { _ ->
                 viewModel.toggleVideoEis()
             }
+            CleanSwitchRow("فلتر الرياح HPF 120Hz (ستيريو VU)", state.controls.audioWindFilterEnabled) { _ ->
+                viewModel.toggleAudioWindFilter()
+            }
+            if (state.grade.preset.category == FilterCategory.LOG) {
+                CleanSwitchRow("معاينة Rec.709 (تسجيل Log خام)", state.grade.logRec709Preview) { _ ->
+                    viewModel.toggleLogRec709Preview()
+                }
+            }
             if (state.videoPipeline == VideoPipelineMode.DIRECT_4K_NATIVE) {
                 CleanSwitchRow("HDR 10-Bit HLG", state.controls.hdr10BitDirect) { v ->
                     viewModel.updateControls { it.copy(hdr10BitDirect = v) }
@@ -2608,7 +2673,7 @@ private fun CleanSettingsDialog(
                             border = BorderStroke(0.6.dp, IosYellow.copy(alpha = 0.6f))
                         ) {
                             Text(
-                                text = "v15.0.0-beta1",
+                                text = "v15.0.0-beta1.3",
                                 color = IosYellow,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.Bold,

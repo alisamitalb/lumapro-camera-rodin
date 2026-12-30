@@ -46,6 +46,7 @@ import kotlin.math.max
 class CinemaGlEngine(
     private val onSurfaceTextureReady: (SurfaceTexture) -> Unit,
     private val onHistogramReady: (bins: FloatArray, clippedPct: Float) -> Unit,
+    private val onScopesReady: (rgbParade: FloatArray, waveform: ByteArray) -> Unit = { _, _ -> },
     private val onGlError: (String) -> Unit = {},
 ) {
 
@@ -190,19 +191,26 @@ class CinemaGlEngine(
                     cy = (cy - 0.5) * 1.16 + 0.5;
                     return clamp(cy, 0.0, 1.0);
                 } else if (id == 12) {
-                    vec3 lin = safePow3(clamp(c, 0.0, 1.0), vec3(2.2));
-                    vec3 lg = log2(lin * 15.0 + 0.14) / log2(15.14);
-                    lg = clamp(lg * 0.82 + 0.10, 0.04, 0.94);
-                    return mix(vec3(luma(lg)), lg, 0.72);
+                    // Official Apple Log piecewise transfer curve (from Rec.709/sRGB linearized input)
+                    vec3 lin = safePow3(clamp(c, 0.0, 1.0), vec3(2.2)) * 1.18;
+                    vec3 lo = 47.287112 * (lin + 0.056411) * (lin + 0.056411);
+                    vec3 hi = 0.085585 * log2(max(lin + 0.009641, vec3(1e-5))) + 0.693369;
+                    vec3 lg = mix(lo, hi, step(vec3(0.01), lin));
+                    return clamp(lg, 0.04, 0.96);
                 } else if (id == 13) {
-                    vec3 lin = safePow3(clamp(c, 0.0, 1.0), vec3(2.2));
-                    vec3 sl = (log(lin * 10.0 + 0.05) / log(10.05)) * 0.78 + 0.12;
-                    sl = clamp(sl, 0.06, 0.92);
-                    return mix(vec3(luma(sl)), sl, 0.68);
+                    // Official Sony S-Log3 piecewise transfer curve (ISO 1023-code normalized)
+                    vec3 lin = safePow3(clamp(c, 0.0, 1.0), vec3(2.2)) * 1.15;
+                    vec3 lo = (lin * ((171.210295 - 95.0) / 0.01125) + 95.0) / 1023.0;
+                    vec3 hi = (420.0 + (log(max((lin + 0.01) / 0.19, vec3(1e-5))) * 0.43429448) * 261.5) / 1023.0;
+                    vec3 sl = mix(lo, hi, step(vec3(0.01125), lin));
+                    return clamp(sl, 0.05, 0.95);
                 } else if (id == 14) {
-                    vec3 fl = safePow3(clamp(c, 0.0, 1.0), vec3(0.78));
-                    fl = fl * 0.80 + 0.10;
-                    return mix(vec3(luma(fl)), fl, 0.75);
+                    // Fujifilm F-Log2 wide-latitude cinema Log curve
+                    vec3 lin = safePow3(clamp(c, 0.0, 1.0), vec3(2.2)) * 1.18;
+                    vec3 lo = 8.799461 * lin + 0.092864;
+                    vec3 hi = 0.245281 * (log(max(5.555556 * lin + 0.064829, vec3(1e-5))) * 0.43429448) + 0.384316;
+                    vec3 fl = mix(lo, hi, step(vec3(0.000889), lin));
+                    return clamp(fl, 0.04, 0.96);
                 } else if (id == 15) {
                     // Leica Authentic: deep sculpted contrast, muted organic greens, cool-slate shadows, warm-creamy highlights
                     vec3 lc = clamp(c, 0.0, 1.0);
@@ -287,6 +295,42 @@ class CinemaGlEngine(
                 return c;
             }
 
+            // Phase 5D Real-Time Log -> Rec.709 Viewfinder Monitoring Assist (applied ONLY on uIsDisplayPass==1!)
+            // Decodes Apple Log / Sony S-Log3 / F-Log2 back to scene-linear, applies filmic shoulder + Rec.709 OETF
+            // so framing & exposure look crisp on screen while the recorded MP4 stays 100% pure untouched Log!
+            vec3 logToRec709DisplayAssist(vec3 logRgb, int presetId) {
+                vec3 x = clamp(logRgb, 0.0, 1.0);
+                vec3 lin;
+                if (presetId == 12) {
+                    // Inverse Apple Log
+                    vec3 lo = sqrt(max(x / 47.287112, vec3(0.0))) - 0.056411;
+                    vec3 hi = exp2((x - 0.693369) / 0.085585) - 0.009641;
+                    lin = max(mix(lo, hi, step(vec3(0.208), x)), vec3(0.0)) / 1.18;
+                } else if (presetId == 13) {
+                    // Inverse Sony S-Log3
+                    vec3 lo = (x * 1023.0 - 95.0) * (0.01125 / (171.210295 - 95.0));
+                    vec3 hi = pow(vec3(10.0), (x * 1023.0 - 420.0) / 261.5) * 0.19 - 0.01;
+                    lin = max(mix(lo, hi, step(vec3(171.21 / 1023.0), x)), vec3(0.0)) / 1.15;
+                } else {
+                    // Inverse F-Log2
+                    vec3 lo = (x - 0.092864) / 8.799461;
+                    vec3 hi = (pow(vec3(10.0), (x - 0.384316) / 0.245281) - 0.064829) / 5.555556;
+                    lin = max(mix(lo, hi, step(vec3(0.100686), x)), vec3(0.0)) / 1.18;
+                }
+                // Filmic highlight rolloff + Rec.709 OETF
+                float pk = max(lin.r, max(lin.g, lin.b));
+                if (pk > 0.78) {
+                    float ex = pk - 0.78;
+                    lin *= ((0.78 + 0.22 * (ex / (ex + 0.38))) / pk);
+                }
+                lin = clamp(lin, 0.0, 1.0);
+                vec3 r709Lo = lin * 4.5;
+                vec3 r709Hi = 1.099 * safePow3(lin, vec3(0.45)) - 0.099;
+                vec3 out709 = mix(r709Lo, r709Hi, step(vec3(0.018), lin));
+                float y7 = luma(out709);
+                return clamp(mix(vec3(y7), out709, 1.08), 0.0, 1.0);
+            }
+
             vec3 mapFalseColor(float y) {
                 if (y < 0.05) return vec3(0.45, 0.05, 0.65);
                 if (y < 0.15) return vec3(0.08, 0.25, 0.85);
@@ -355,6 +399,7 @@ class CinemaGlEngine(
                 uniform float uTime;
 
                 uniform int uIsDisplayPass;
+                uniform int uLogRec709Preview;
                 uniform int uFocusPeaking;
                 uniform float uZebraThreshold;
                 uniform int uFalseColor;
@@ -530,6 +575,8 @@ class CinemaGlEngine(
                         vec3 lUv = (clamp(c, 0.0, 1.0) * (lN - 1.0) + 0.5) / lN;
                         vec3 lutColor = texture(uLutTex, lUv).rgb;
                         c = mix(c, lutColor, uLutIntensity);
+                    } else if (uIsDisplayPass == 1 && uLogRec709Preview == 1 && uPresetId >= 12 && uPresetId <= 14) {
+                        c = logToRec709DisplayAssist(c, uPresetId);
                     }
 
                     // Soft warm optical highlight halation / bloom (strictly skipped on Natural when uHalation == 0!)
@@ -726,6 +773,7 @@ class CinemaGlEngine(
             uniform float uTime;
 
             uniform int uIsDisplayPass;
+            uniform int uLogRec709Preview;
             uniform int uFocusPeaking;
             uniform float uZebraThreshold;
             uniform int uFalseColor;
@@ -952,19 +1000,19 @@ class CinemaGlEngine(
                 bool isDirectLog = (uPresetId == 12 || uPresetId == 13 || uPresetId == 14);
 
                 if (isDirectLog) {
-                    vec3 logIn = lin * 1.15;
+                    vec3 logIn = max(lin, vec3(0.0)) * 1.18;
                     if (uPresetId == 12) {
-                        vec3 lg = log2(logIn * 20.0 + 0.08) / log2(20.08);
-                        c = clamp(lg * 0.88 + 0.07, 0.04, 0.96);
-                        c = mix(vec3(luma(c)), c, 0.85);
+                        vec3 lo = 47.287112 * (logIn + 0.056411) * (logIn + 0.056411);
+                        vec3 hi = 0.085585 * log2(max(logIn + 0.009641, vec3(1e-5))) + 0.693369;
+                        c = clamp(mix(lo, hi, step(vec3(0.01), logIn)), 0.04, 0.96);
                     } else if (uPresetId == 13) {
-                        vec3 sl = log2(logIn * 16.0 + 0.06) / log2(16.06);
-                        c = clamp(sl * 0.85 + 0.08, 0.05, 0.95);
-                        c = mix(vec3(luma(c)), c, 0.82);
+                        vec3 lo = (logIn * ((171.210295 - 95.0) / 0.01125) + 95.0) / 1023.0;
+                        vec3 hi = (420.0 + (log(max((logIn + 0.01) / 0.19, vec3(1e-5))) * 0.43429448) * 261.5) / 1023.0;
+                        c = clamp(mix(lo, hi, step(vec3(0.01125), logIn)), 0.05, 0.95);
                     } else {
-                        vec3 dl = log2(logIn * 14.0 + 0.08) / log2(14.08);
-                        c = clamp(dl * 0.88 + 0.07, 0.04, 0.96);
-                        c = mix(vec3(luma(c)), c, 0.88);
+                        vec3 lo = 8.799461 * logIn + 0.092864;
+                        vec3 hi = 0.245281 * (log(max(5.555556 * logIn + 0.064829, vec3(1e-5))) * 0.43429448) + 0.384316;
+                        c = clamp(mix(lo, hi, step(vec3(0.000889), logIn)), 0.04, 0.96);
                     }
                 } else {
                     float yLin = luma(lin);
@@ -1057,6 +1105,8 @@ class CinemaGlEngine(
                     vec3 lUv = (clamp(c, 0.0, 1.0) * (lN - 1.0) + 0.5) / lN;
                     vec3 lutColor = texture(uLutTex, lUv).rgb;
                     c = mix(c, lutColor, uLutIntensity);
+                } else if (uIsDisplayPass == 1 && uLogRec709Preview == 1 && isDirectLog) {
+                    c = logToRec709DisplayAssist(c, uPresetId);
                 }
 
                 if (uGrain > 0.005) {
@@ -2015,9 +2065,14 @@ class CinemaGlEngine(
 
     private fun computeHistogram(rgba: ByteArray) {
         val counts = IntArray(32)
+        val rCounts = IntArray(16)
+        val gCounts = IntArray(16)
+        val bCounts = IntArray(16)
+        val waveCounts = IntArray(32 * 16)
         val total = ANALYSIS_W * ANALYSIS_H
         var clipped = 0
         val wantScene = sceneMetricsEnabled && sceneMetricsListener != null
+        val wantScopes = histogramEnabled
 
         var sumLuma = 0f
         var darkCount = 0
@@ -2049,6 +2104,15 @@ class CinemaGlEngine(
                 val y = (0.2126f * r + 0.7152f * g + 0.0722f * b).toInt().coerceIn(0, 255)
                 counts[y ushr 3]++
                 if (y >= 246) clipped++
+
+                if (wantScopes) {
+                    rCounts[r ushr 4]++
+                    gCounts[g ushr 4]++
+                    bCounts[b ushr 4]++
+                    val col = (px ushr 1).coerceIn(0, 31)
+                    val ireRow = (y ushr 4).coerceIn(0, 15)
+                    waveCounts[ireRow * 32 + col]++
+                }
 
                 if (wantScene) {
                     sumLuma += y / 255f
@@ -2087,10 +2151,29 @@ class CinemaGlEngine(
                 }
             }
         }
-        if (histogramEnabled && !externalHardwareHistogramActive) {
-            val maxC = counts.maxOrNull()?.coerceAtLeast(1) ?: 1
-            val norm = FloatArray(32) { idx -> counts[idx].toFloat() / maxC.toFloat() }
-            onHistogramReady(norm, (clipped * 100f) / total)
+        if (wantScopes) {
+            if (!externalHardwareHistogramActive) {
+                val maxC = counts.maxOrNull()?.coerceAtLeast(1) ?: 1
+                val norm = FloatArray(32) { idx -> counts[idx].toFloat() / maxC.toFloat() }
+                onHistogramReady(norm, (clipped * 100f) / total)
+            }
+            val maxRgb = max(
+                rCounts.maxOrNull() ?: 1,
+                max(gCounts.maxOrNull() ?: 1, bCounts.maxOrNull() ?: 1)
+            ).coerceAtLeast(1).toFloat()
+            val parade = FloatArray(48)
+            for (i in 0 until 16) {
+                parade[i] = rCounts[i] / maxRgb
+                parade[16 + i] = gCounts[i] / maxRgb
+                parade[32 + i] = bCounts[i] / maxRgb
+            }
+            val waveBytes = ByteArray(32 * 16)
+            for (i in 0 until 32 * 16) {
+                val c = waveCounts[i]
+                val v = if (c == 0) 0 else ((kotlin.math.sqrt(c.toFloat() / 12f).coerceIn(0f, 1f)) * 255f).toInt()
+                waveBytes[i] = v.coerceIn(0, 255).toByte()
+            }
+            onScopesReady(parade, waveBytes)
         }
         if (wantScene) {
             val fTot = total.toFloat().coerceAtLeast(1f)
@@ -2350,6 +2433,10 @@ class CinemaGlEngine(
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uTime"), (System.currentTimeMillis() % 10000L) / 1000f)
 
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uIsDisplayPass"), if (isDisplayPass) 1 else 0)
+        val rec709Loc = GLES30.glGetUniformLocation(program, "uLogRec709Preview")
+        if (rec709Loc >= 0) {
+            GLES30.glUniform1i(rec709Loc, if (p.logRec709Preview) 1 else 0)
+        }
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uFocusPeaking"), if (p.focusPeaking) 1 else 0)
         GLES30.glUniform1f(GLES30.glGetUniformLocation(program, "uZebraThreshold"), p.zebraLevel.threshold)
         GLES30.glUniform1i(GLES30.glGetUniformLocation(program, "uFalseColor"), if (p.falseColor) 1 else 0)
